@@ -89,6 +89,48 @@ class ConfigError(Exception):
     """配置文件有问题时抛出，消息里必须能定位到具体字段"""
 
 
+# prompt.file / hooks.file 允许的扩展名。限定扩展名是为了让「提示词」永远写不成 .py：
+# 配置页的保存/导入会把提示词内容写到 prompt.file，若允许 hooks.py 就等于能写出可执行代码。
+PROMPT_FILE_SUFFIXES: tuple[str, ...] = (".md", ".txt")
+HOOKS_FILE_SUFFIXES: tuple[str, ...] = (".py",)
+
+
+def safe_bot_file(bot_dir: Path | str, rel: str, *, suffixes: tuple[str, ...]) -> Path:
+    """
+    把 bot.yaml 里填的相对路径解析成 bot 目录内的真实路径。
+
+    以下情况一律拒绝（抛 ConfigError）：
+    - 空值、绝对路径、带盘符或根（C:/x、/x、\\x）
+    - 路径里有 ..
+    - resolve() 之后不在 bot 目录内（含软链接逃逸）
+    - 扩展名不在 suffixes 里
+
+    用 is_relative_to 而不是字符串 startswith：后者会把 bots/hr-bot2 误判成
+    bots/hr-bot 的子路径。prompt.file / hooks.file 的加载、配置页的读写都走这里。
+    """
+    rel = str(rel or "").strip()
+    p = Path(rel)
+    # ":" 一并拒绝：Windows 盘符相对路径（C:x.md）和 NTFS 备用数据流（x.md:evil）
+    if not rel or ":" in rel or p.is_absolute() or p.drive or p.root or ".." in p.parts:
+        raise ConfigError(_m(
+            f"文件路径不合法（必须是 Agent 目录内的相对路径）：{rel}",
+            f"Invalid file path (must be a relative path inside the Agent directory): {rel}",
+        ))
+    base = Path(bot_dir).resolve()
+    target = (base / p).resolve()
+    if not target.is_relative_to(base):
+        raise ConfigError(_m(
+            f"文件路径不合法（解析后跑出了 Agent 目录）：{rel}",
+            f"Invalid file path (resolves outside the Agent directory): {rel}",
+        ))
+    if target.suffix.lower() not in suffixes:
+        raise ConfigError(_m(
+            f"文件路径不合法（只允许 {'/'.join(suffixes)} 文件）：{rel}",
+            f"Invalid file path (only {'/'.join(suffixes)} files are allowed): {rel}",
+        ))
+    return target
+
+
 # --------------------------------------------------------------------------
 # 数据结构
 # --------------------------------------------------------------------------
@@ -712,7 +754,7 @@ def _parse_prompt(raw: Any, bot_dir: Path) -> tuple[str, str]:
         return text, "inline"
 
     rel = str(data["file"]).strip()
-    prompt_path = (bot_dir / rel).resolve()
+    prompt_path = safe_bot_file(bot_dir, rel, suffixes=PROMPT_FILE_SUFFIXES)
     return _read_prompt_file(prompt_path), str(prompt_path)
 
 
@@ -1055,7 +1097,8 @@ def _parse_hooks(raw: Any, bot_dir: Path) -> Path | None:
     if not rel:
         return None
 
-    path = (bot_dir / rel).resolve()
+    # 越界 / 非 .py 直接报错（以前是 resolve 后不做约束，能指向任意 .py 并被执行）
+    path = safe_bot_file(bot_dir, rel, suffixes=HOOKS_FILE_SUFFIXES)
     if not path.is_file():
         logger.warning("hooks.file 指向的文件不存在，将不加载任何 hook：%s", path)
         return None

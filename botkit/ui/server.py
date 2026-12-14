@@ -11,7 +11,9 @@ aiohttp（本来就是依赖）+ 一个静态单页，没有构建步骤 ——
 
 from __future__ import annotations
 
+import hmac
 import logging
+import secrets
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -47,6 +49,15 @@ Handler = Callable[[web.Request], Awaitable[web.StreamResponse]]
 
 # 项目根目录（bots/ 的父目录）。用 AppKey 而不是裸字符串，aiohttp 推荐这么写
 PROJECT_ROOT = web.AppKey("project_root", Path)
+
+# 会话 token：每次启动随机生成、只放内存，注入到 index.html 的 <meta>，
+# 前端所有 /api 请求用这个头带回来。外部网页受同源策略限制读不到首页，拿不到它。
+UI_TOKEN = web.AppKey("ui_token", str)
+TOKEN_HEADER = "X-Botkit-Token"
+TOKEN_PLACEHOLDER = "__BOTKIT_TOKEN__"
+
+LOOPBACK_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "::1"})
+_UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 
 def _root(request: web.Request) -> Path:
@@ -109,6 +120,71 @@ async def local_only_middleware(
             "配置页面只允许本机访问",
             "The config page is accessible from the local machine only",
         ), status=403)
+    return await handler(request)
+
+
+def _hostname(host_header: str) -> str:
+    """从 Host 头里取主机名（去掉端口），兼容 [::1]:8771 这种 IPv6 写法。"""
+    h = (host_header or "").strip().lower()
+    if h.startswith("["):
+        end = h.find("]")
+        return h[1:end] if end > 0 else ""
+    if h.count(":") == 1:
+        return h.rsplit(":", 1)[0]
+    return h
+
+
+@web.middleware
+async def request_guard_middleware(
+    request: web.Request, handler: Handler
+) -> web.StreamResponse:
+    """
+    挡住「本机浏览器里的恶意网页」—— local_only_middleware 只看来源 IP，
+    而本机浏览器发出的请求 IP 天然是 127.0.0.1，那一道拦不住网页。
+
+    1. Host 必须是回环地址：防 DNS rebinding（攻击者域名解析到 127.0.0.1 后读接口返回）
+    2. /api/*：Origin 必须同源；没 Origin 时 Sec-Fetch-Site 必须是 same-origin/none
+    3. /api/* 带请求体的写操作必须是 application/json：逼跨站请求走 CORS 预检，
+       服务端不回 CORS 头，预检必败（以前 text/plain 的简单请求能直接打进来）
+    4. /api/* 必须带正确的会话 token
+    """
+    host = request.headers.get("Host", "")
+    if _hostname(host) not in LOOPBACK_HOSTNAMES:
+        logger.warning("拒绝了 Host=%r 的请求（配置页只接受 127.0.0.1 / localhost）", host)
+        return _fail(_m(
+            "请用 127.0.0.1 或 localhost 访问配置页面",
+            "Please open the config page via 127.0.0.1 or localhost",
+        ), status=403)
+
+    if not request.path.startswith("/api/"):
+        return await handler(request)
+
+    origin = request.headers.get("Origin")
+    if origin is not None:
+        if origin.strip().lower() != f"http://{host.strip().lower()}":
+            logger.warning("拒绝了跨站请求 Origin=%r %s %s", origin, request.method, request.path)
+            return _fail(_m("跨站请求被拒绝", "Cross-site request rejected"), status=403)
+    else:
+        site = request.headers.get("Sec-Fetch-Site")
+        if site is not None and site not in ("same-origin", "none"):
+            logger.warning("拒绝了跨站请求 Sec-Fetch-Site=%r %s %s", site, request.method, request.path)
+            return _fail(_m("跨站请求被拒绝", "Cross-site request rejected"), status=403)
+
+    if request.method in _UNSAFE_METHODS and request.body_exists:
+        if request.content_type != "application/json":
+            return _fail(_m(
+                "请求体必须是 application/json",
+                "Request body must be application/json",
+            ), status=415)
+
+    sent = request.headers.get(TOKEN_HEADER, "")
+    expected = request.app[UI_TOKEN]
+    if not hmac.compare_digest(sent.encode("utf-8"), expected.encode("utf-8")):
+        return _fail(_m(
+            "页面会话已失效（配置页可能重启过），请刷新页面",
+            "Page session expired (the config page may have restarted); please reload",
+        ), status=401)
+
     return await handler(request)
 
 
@@ -327,8 +403,19 @@ async def index(request: web.Request) -> web.StreamResponse:
     target = STATIC_DIR / "index.html"
     if not target.is_file():
         return web.Response(text="缺少 index.html，安装可能不完整", status=500)
-    return web.FileResponse(
-        target, headers={"Cache-Control": "no-store"}
+    html = target.read_text(encoding="utf-8").replace(
+        TOKEN_PLACEHOLDER, request.app[UI_TOKEN]
+    )
+    return web.Response(
+        text=html,
+        content_type="text/html",
+        headers={
+            "Cache-Control": "no-store",
+            # 首页里有会话 token，禁止被别的站点嵌进 iframe（点击劫持）
+            "X-Frame-Options": "DENY",
+            "Content-Security-Policy": "frame-ancestors 'none'",
+            "Referrer-Policy": "no-referrer",
+        },
     )
 
 
@@ -354,11 +441,20 @@ async def static_file(request: web.Request) -> web.StreamResponse:
 # --------------------------------------------------------------------------
 
 
-def create_app(project_root: Path | str = ".") -> web.Application:
+def create_app(
+    project_root: Path | str = ".", *, token: str | None = None
+) -> web.Application:
+    """token 只给测试用；正常启动每次随机生成。"""
     app = web.Application(
-        middlewares=[lang_middleware, local_only_middleware, error_middleware]
+        middlewares=[
+            lang_middleware,
+            local_only_middleware,
+            request_guard_middleware,
+            error_middleware,
+        ]
     )
     app[PROJECT_ROOT] = Path(project_root).resolve()
+    app[UI_TOKEN] = token or secrets.token_urlsafe(32)
 
     app.router.add_get("/", index)
     app.router.add_get("/api/options", api_options)
@@ -394,6 +490,10 @@ def serve(
     open_browser: bool = True,
 ) -> None:
     """启动配置页面，阻塞直到 Ctrl+C"""
+    if _hostname(host) not in LOOPBACK_HOSTNAMES:
+        # 这个页面没有登录、能读写密钥，只能当本机小工具用
+        print(f"\n拒绝启动：配置页面只能监听本机回环地址（127.0.0.1 / localhost / ::1），收到的是 {host}")
+        raise SystemExit(2)
     root = Path(project_root).resolve()
     url = f"http://{host}:{port}/"
 

@@ -12,7 +12,13 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from botkit.ui import service
-from botkit.ui.server import STATIC_DIR, create_app
+from botkit.ui.server import STATIC_DIR, TOKEN_HEADER, UI_TOKEN, create_app
+
+
+def _client(app, **kwargs) -> TestClient:
+    """带上会话 token 的测试客户端（模拟正常页面发出的请求）"""
+    headers = {TOKEN_HEADER: app[UI_TOKEN], **kwargs.pop("headers", {})}
+    return TestClient(TestServer(app), headers=headers, **kwargs)
 
 
 @pytest.fixture
@@ -38,7 +44,7 @@ def ready_bot(project: Path):
 
 @pytest.fixture
 async def client(project: Path):
-    async with TestClient(TestServer(create_app(project))) as test_client:
+    async with _client(create_app(project)) as test_client:
         yield test_client
 
 
@@ -389,7 +395,7 @@ async def test_probe_mcp_lists_tools(client, project, monkeypatch):
         svc, "McpToolClient", lambda servers: real_client_cls(servers, connector=connector)
     )
 
-    async with TestClient(TestServer(create_app(project))) as test_client:
+    async with _client(create_app(project)) as test_client:
         resp = await test_client.post("/api/bots/probe-bot/probe/mcp")
         payload = await resp.json()
 
@@ -479,7 +485,7 @@ async def test_unexpected_error_becomes_500_json(project, monkeypatch):
 
     monkeypatch.setattr(server_module.service, "list_bots", boom)
 
-    async with TestClient(TestServer(create_app(project))) as test_client:
+    async with _client(create_app(project)) as test_client:
         resp = await test_client.get("/api/bots")
         assert resp.status == 500
         assert "内部炸了" in (await resp.json())["error"]
@@ -524,7 +530,7 @@ async def test_preview_stream_route_emits_sse(project, monkeypatch):
 
     monkeypatch.setattr(server_module.service, "preview_chat_stream", fake_stream)
 
-    async with TestClient(TestServer(create_app(project))) as c:
+    async with _client(create_app(project)) as c:
         resp = await c.post(
             "/api/bots/hr-bot/preview/stream",
             json={"message": "hi"},
@@ -551,7 +557,7 @@ async def test_preview_stream_route_precheck_error_is_json(project, monkeypatch)
 
     monkeypatch.setattr(server_module.service, "preview_chat_stream", fake_stream)
 
-    async with TestClient(TestServer(create_app(project))) as c:
+    async with _client(create_app(project)) as c:
         resp = await c.post(
             "/api/bots/hr-bot/preview/stream",
             json={"message": "hi"},
@@ -613,3 +619,101 @@ async def test_usage_endpoint_month_param(client, ready_bot):
     data = await resp.json()
     assert data["current"] == "202609"
     assert data["summary"]["total_tokens"] == 10
+
+
+# --------------------------------------------------------------------------
+# 请求守卫：Host / Origin / Content-Type / 会话 token
+# --------------------------------------------------------------------------
+
+
+async def test_index_injects_session_token(project):
+    app = create_app(project, token="tok-123")
+    async with _client(app) as c:
+        resp = await c.get("/")
+        text = await resp.text()
+    assert resp.status == 200
+    assert 'content="tok-123"' in text
+    assert "__BOTKIT_TOKEN__" not in text
+    assert resp.headers["X-Frame-Options"] == "DENY"
+
+
+async def test_token_changes_per_app(project):
+    assert create_app(project)[UI_TOKEN] != create_app(project)[UI_TOKEN]
+
+
+async def test_api_requires_token(project):
+    app = create_app(project)
+    async with TestClient(TestServer(app)) as c:  # 不带 token
+        resp = await c.get("/api/bots")
+        assert resp.status == 401
+        resp = await c.get("/api/bots", headers={TOKEN_HEADER: "wrong"})
+        assert resp.status == 401
+
+
+async def test_index_does_not_require_token(project):
+    async with TestClient(TestServer(create_app(project))) as c:
+        resp = await c.get("/")
+        assert resp.status == 200
+
+
+async def test_foreign_host_rejected(client):
+    """DNS rebinding：攻击者域名解析到 127.0.0.1，Host 头是攻击者域名"""
+    for path in ("/", "/api/bots", "/static/app.js"):
+        resp = await client.get(path, headers={"Host": "evil.example.com:8771"})
+        assert resp.status == 403, path
+
+
+async def test_loopback_hosts_accepted(client):
+    for host in ("localhost:8771", "127.0.0.1:8771", "[::1]:8771"):
+        resp = await client.get("/api/bots", headers={"Host": host})
+        assert resp.status == 200, host
+
+
+async def test_cross_origin_rejected(client):
+    resp = await client.post(
+        "/api/bots", json={"name": "x-bot"}, headers={"Origin": "http://evil.example.com"}
+    )
+    assert resp.status == 403
+
+
+async def test_null_origin_rejected(client):
+    resp = await client.get("/api/bots", headers={"Origin": "null"})
+    assert resp.status == 403
+
+
+async def test_same_origin_accepted(client):
+    host = f"{client.server.host}:{client.server.port}"
+    resp = await client.post(
+        "/api/bots", json={"name": "same-origin-bot"}, headers={"Origin": f"http://{host}"}
+    )
+    # 建 bot 成功返回 201 Created；这里只要求没被守卫拦下（403/415/401）
+    assert resp.status == 201
+
+
+async def test_cross_site_fetch_metadata_rejected(client):
+    resp = await client.get("/api/bots", headers={"Sec-Fetch-Site": "cross-site"})
+    assert resp.status == 403
+
+
+async def test_text_plain_body_rejected(client, project):
+    """外部网页能发的「简单请求」：text/plain 的 POST，不触发 CORS 预检"""
+    payload = '{"name": "evil-bot", "values": {"name": "evil-bot"}}'
+    resp = await client.post(
+        "/api/bots/import", data=payload, headers={"Content-Type": "text/plain"}
+    )
+    assert resp.status == 415
+    assert not (project / "bots" / "evil-bot").exists()
+
+
+async def test_bodyless_post_and_delete_still_work(client, ready_bot):
+    resp = await client.post("/api/bots/hr-bot/validate")
+    assert resp.status == 200
+    resp = await client.delete("/api/bots/hr-bot")
+    assert resp.status == 200
+
+
+def test_serve_refuses_non_loopback_host(project):
+    from botkit.ui.server import serve
+
+    with pytest.raises(SystemExit):
+        serve(project, host="0.0.0.0", open_browser=False)

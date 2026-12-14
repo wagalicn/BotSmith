@@ -1098,3 +1098,82 @@ def test_read_usage_bad_month_falls_back_to_latest(project, bot):
 def test_read_usage_rejects_path_traversal(project):
     with pytest.raises(UiError):
         service.read_usage(project, "../etc")
+
+
+# --------------------------------------------------------------------------
+# P0：读配置不执行 hooks.py；prompt.file / hooks.file 路径约束
+# --------------------------------------------------------------------------
+
+
+def _set_prompt_file(bot: Path, rel: str) -> None:
+    raw = yaml.safe_load((bot / "bot.yaml").read_text(encoding="utf-8"))
+    raw["prompt"] = {"file": rel}
+    (bot / "bot.yaml").write_text(yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
+
+
+def test_read_bot_does_not_execute_hooks(project, bot):
+    marker = project / "pwned.txt"
+    (bot / "hooks.py").write_text(
+        f"open({str(marker)!r}, 'w').write('x')\n"
+        "def on_message(text, ctx):\n    return None\n"
+        "async def before_reply(text, ctx):\n    return text\n",
+        encoding="utf-8",
+    )
+    data = service.read_bot(project, "hr-bot")
+    assert data["hooks"]["implemented"] == ["on_message", "before_reply"]
+    assert not marker.exists()
+
+
+def test_read_bot_reports_hooks_syntax_error(project, bot):
+    (bot / "hooks.py").write_text("def on_message(:\n", encoding="utf-8")
+    data = service.read_bot(project, "hr-bot")
+    assert data["hooks"]["exists"] is True
+    assert data["hooks"]["implemented"] == []
+    assert "第 1 行" in data["hooks"]["error"]
+
+
+def test_read_bot_does_not_read_files_outside_bot_dir(project, bot):
+    (project / "secret.md").write_text("TOP-SECRET", encoding="utf-8")
+    _set_prompt_file(bot, "../../secret.md")
+    data = service.read_bot(project, "hr-bot")
+    assert "TOP-SECRET" not in data["prompt"]
+
+
+@pytest.mark.parametrize(
+    "rel",
+    ["../hr-bot2/x.md", "hooks.py", "sub/../../x.md", "C:/x.md", "/abs/x.md", "x.py"],
+)
+def test_save_prompt_file_rejected(project, bot, rel):
+    (project / "bots" / "hr-bot2").mkdir()
+    data = service.read_bot(project, "hr-bot")
+    data["values"]["prompt"] = {"file": rel}
+    with pytest.raises(UiError, match="不合法"):
+        service.save_bot(project, "hr-bot", {"values": data["values"], "prompt": "print(1)"})
+    assert not (project / "bots" / "hr-bot2" / "x.md").exists()
+
+
+def test_save_prompt_in_subdir_still_allowed(project, bot):
+    data = service.read_bot(project, "hr-bot")
+    data["values"]["prompt"] = {"file": "prompts/main.md"}
+    service.save_bot(project, "hr-bot", {"values": data["values"], "prompt": "子目录"})
+    assert (bot / "prompts" / "main.md").read_text(encoding="utf-8").strip() == "子目录"
+
+
+def test_save_hooks_file_outside_rejected(project, bot):
+    data = service.read_bot(project, "hr-bot")
+    data["values"]["hooks"] = {"file": "../../evil.py"}
+    with pytest.raises(UiError, match="不合法"):
+        service.save_bot(project, "hr-bot", {"values": data["values"]})
+
+
+def test_import_cannot_write_hooks_py(project, bot):
+    """攻击链第 2 步：导入时把提示词写成 hooks.py"""
+    exported = service.export_bot(project, "hr-bot")
+    payload = {
+        "name": "evil-bot",
+        "values": {**exported["values"], "prompt": {"file": "hooks.py"}},
+        "prompt": "import os\n",
+    }
+    with pytest.raises(UiError, match="不合法"):
+        service.import_bot(project, payload)
+    assert not (project / "bots" / "evil-bot").exists()

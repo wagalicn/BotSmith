@@ -78,9 +78,19 @@ function setPath(obj, path, value) {
   node[keys.at(-1)] = value;
 }
 
+// 配置页会话 token：服务端每次启动随机生成并注入 index.html，所有 /api 请求都要带上。
+// 配置页重启后旧 token 失效，后端返回 401，提示刷新页面。
+const UI_TOKEN = document.querySelector('meta[name="botkit-token"]')?.content || "";
+
 async function api(method, url, body) {
   // 带上当前界面语言，让后端（校验报错 / 配置摘要）按同一语言返回
-  const options = { method, headers: { "Accept-Language": getLang() === "en" ? "en" : "zh" } };
+  const options = {
+    method,
+    headers: {
+      "Accept-Language": getLang() === "en" ? "en" : "zh",
+      "X-Botkit-Token": UI_TOKEN,
+    },
+  };
   if (body !== undefined) {
     options.headers["Content-Type"] = "application/json";
     options.body = JSON.stringify(body);
@@ -1826,6 +1836,7 @@ async function sendPreview() {
           "Content-Type": "application/json",
           "Accept": "text/event-stream",
           "Accept-Language": getLang() === "en" ? "en" : "zh",
+          "X-Botkit-Token": UI_TOKEN,
         },
         body: JSON.stringify({
           message,
