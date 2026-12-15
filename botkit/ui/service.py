@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import logging
 import os
@@ -24,6 +25,8 @@ from typing import Any, Iterator
 import yaml
 
 from botkit.config import (
+    HOOKS_FILE_SUFFIXES,
+    PROMPT_FILE_SUFFIXES,
     SKILLS_DIRNAME,
     ConfigError,
     VALID_IDENTITY_SOURCES,
@@ -34,6 +37,7 @@ from botkit.config import (
     get_message_lang,
     load_bot_config,
     reset_message_lang,
+    safe_bot_file,
     set_message_lang,
 )
 from botkit.mcp_client import McpError, McpToolClient, describe_exception
@@ -96,6 +100,14 @@ def is_mcp_header_var(var_name: str) -> bool:
 
 class UiError(Exception):
     """页面操作失败，消息会直接显示给用户"""
+
+
+def _bot_file(bot_dir: Path, rel: str, suffixes: tuple[str, ...]) -> Path:
+    """safe_bot_file 的页面版：ConfigError 转成 UiError，消息原样透给用户。"""
+    try:
+        return safe_bot_file(bot_dir, rel, suffixes=suffixes)
+    except ConfigError as e:
+        raise UiError(str(e)) from e
 
 
 # --------------------------------------------------------------------------
@@ -346,8 +358,13 @@ def read_bot(root: Path | str, name: str) -> dict[str, Any]:
     prompt_text = ""
     prompt_file = ((raw.get("prompt") or {}) if isinstance(raw.get("prompt"), dict) else {}).get("file")
     if prompt_file:
-        candidate = (bot_dir / str(prompt_file)).resolve()
-        if candidate.is_file():
+        # 路径不合法时不读（以前这里完全没检查，能把本机任意文件内容回显到页面）。
+        # 不在这里抛错，页面照常打开；校验结果里会报出具体原因。
+        try:
+            candidate: Path | None = _bot_file(bot_dir, str(prompt_file), PROMPT_FILE_SUFFIXES)
+        except UiError:
+            candidate = None
+        if candidate is not None and candidate.is_file():
             prompt_text = candidate.read_text(encoding="utf-8")
 
     env_values = read_env_file(bot_dir / ".env")
@@ -503,32 +520,62 @@ def _server_url_var(server: dict[str, Any]) -> str | None:
 def _hooks_state(
     bot_dir: Path, raw: dict[str, Any], env_values: dict[str, str]
 ) -> dict[str, Any]:
-    """hooks.py 的状态，只做展示用，页面不编辑代码。"""
+    """
+    hooks.py 的状态，只做展示用，页面不编辑代码。
+
+    只做静态解析（ast），绝不 import / 执行 hooks.py：打开配置页是「读」操作，
+    以前这里会 exec_module，导致只要能往 bot 目录写个 hooks.py、再让人打开配置页，
+    就能在本机执行任意代码。代价是缺依赖、顶层代码报错这类运行期问题在这里
+    看不到，要到「预览测试」或真正启动时才暴露。
+
+    env_values 参数保留只为兼容调用方签名，已不再使用。
+    """
+    from botkit.hooks import HOOK_NAMES
+
     hooks_cfg = raw.get("hooks") if isinstance(raw.get("hooks"), dict) else {}
-    rel = (hooks_cfg or {}).get("file") or "hooks.py"
-    path = (bot_dir / str(rel)).resolve()
-    if not path.is_file():
-        return {"file": str(rel), "exists": False, "implemented": []}
-
-    from botkit.hooks import HookError, load_hooks
-
-    # 和配置加载一致：进程显式注入优先于 bot 自己的 .env。
-    hook_env = {
-        name: os.environ.get(name, value)
-        for name, value in env_values.items()
-    }
+    rel = str((hooks_cfg or {}).get("file") or "hooks.py")
     try:
-        hooks = load_hooks(path, env_values=hook_env)
-        implemented = hooks.implemented
-        error = ""
-    except HookError as e:
-        implemented = []
-        error = str(e)
+        path = _bot_file(bot_dir, rel, HOOKS_FILE_SUFFIXES)
+    except UiError as e:
+        return {"file": rel, "exists": False, "implemented": [], "error": str(e)}
+    if not path.is_file():
+        return {"file": rel, "exists": False, "implemented": []}
+
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except SyntaxError as e:
+        return {
+            "file": rel,
+            "exists": True,
+            "implemented": [],
+            "error": _m(
+                f"hooks 文件有语法错误：第 {e.lineno} 行 {e.msg}",
+                f"Syntax error in hooks file: line {e.lineno}, {e.msg}",
+            ),
+        }
+    except (OSError, UnicodeDecodeError, ValueError) as e:
+        return {
+            "file": rel,
+            "exists": True,
+            "implemented": [],
+            "error": _m(
+                f"读不了 hooks 文件：{type(e).__name__}: {e}",
+                f"Cannot read hooks file: {type(e).__name__}: {e}",
+            ),
+        }
+
+    defined = {
+        node.name
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    # 按框架定义的顺序列出，和以前 Hooks.implemented 的展示一致
+    implemented = [name for name in HOOK_NAMES if name in defined]
     return {
-        "file": str(rel),
+        "file": rel,
         "exists": True,
         "implemented": implemented,
-        "error": error,
+        "error": "",
     }
 
 
@@ -554,6 +601,11 @@ def save_bot(root: Path | str, name: str, payload: dict[str, Any]) -> dict[str, 
 
     _check_values(values)
 
+    # hooks.file 也在落盘前拦一次，别让不合法的路径写进 bot.yaml
+    hooks_cfg = values.get("hooks") if isinstance(values.get("hooks"), dict) else {}
+    if (hooks_cfg or {}).get("file"):
+        _bot_file(bot_dir, str(hooks_cfg["file"]), HOOKS_FILE_SUFFIXES)
+
     # MCP 地址：前端在工具页填明文，这里把明文落到 .env 的 MCP_URL_<NAME>，
     # bot.yaml 里 url 存成 ${MCP_URL_<NAME>} 占位符（不进 git）。
     env_from_addresses = _extract_server_addresses(bot_dir, values)
@@ -571,12 +623,9 @@ def save_bot(root: Path | str, name: str, payload: dict[str, Any]) -> dict[str, 
 
     # 写提示词。用 inline 的 bot 不写文件
     if prompt_file and isinstance(prompt_text, str):
-        target = (bot_dir / str(prompt_file)).resolve()
-        if not str(target).startswith(str(bot_dir)):
-            raise UiError(_m(
-                f"提示词文件路径不合法：{prompt_file}",
-                f"Invalid prompt file path: {prompt_file}",
-            ))
+        # 统一用 safe_bot_file：目录约束用 is_relative_to（以前的 startswith 会放过
+        # 同名前缀的兄弟目录），并限定 .md/.txt，防止把提示词内容写成 hooks.py。
+        target = _bot_file(bot_dir, str(prompt_file), PROMPT_FILE_SUFFIXES)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(prompt_text.rstrip("\n") + "\n", encoding="utf-8")
 

@@ -647,3 +647,33 @@ def test_api_disabled_allows_empty_token(bot_dir_factory, base_env):
     cfg = load_bot_config(bot_dir_factory(yaml_text=yaml_text))
     assert cfg.api.enabled is False
     assert cfg.api.token == ""
+
+
+# --------------------------------------------------------------------------
+# P0：prompt.file / hooks.file 必须在 bot 目录内
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("rel", ["../outside.md", "/abs/outside.md", "C:/outside.md", "prompt.py"])
+def test_prompt_file_outside_bot_dir_rejected(bot_dir_factory, base_env, rel):
+    yaml_text = MINIMAL_YAML.replace("file: prompt.md", f"file: {rel}")
+    with pytest.raises(ConfigError, match="文件路径不合法"):
+        load_bot_config(bot_dir_factory(yaml_text=yaml_text))
+
+
+@pytest.mark.parametrize("rel", ["../../evil.py", "/tmp/evil.py", "hooks.txt"])
+def test_hooks_file_outside_bot_dir_rejected(bot_dir_factory, base_env, rel):
+    yaml_text = MINIMAL_YAML + f"\nhooks:\n  file: {rel}\n"
+    with pytest.raises(ConfigError, match="文件路径不合法"):
+        load_bot_config(bot_dir_factory(yaml_text=yaml_text))
+
+
+def test_safe_bot_file_rejects_prefix_sibling(tmp_path):
+    from botkit.config import safe_bot_file
+
+    (tmp_path / "hr-bot").mkdir()
+    (tmp_path / "hr-bot2").mkdir()
+    with pytest.raises(ConfigError):
+        safe_bot_file(tmp_path / "hr-bot", "../hr-bot2/x.md", suffixes=(".md",))
+    ok = safe_bot_file(tmp_path / "hr-bot", "sub/x.md", suffixes=(".md",))
+    assert ok == (tmp_path / "hr-bot" / "sub" / "x.md").resolve()
