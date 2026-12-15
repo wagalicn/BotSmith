@@ -54,7 +54,13 @@ def full_values() -> dict:
                 {"tool": "submit_expense", "arg": "applicant"},
             ],
         },
-        "session": {"scope": "group", "max_turns": 5, "ttl_seconds": 600},
+        "session": {
+            "scope": "group",
+            "max_turns": 5,
+            "ttl_seconds": 600,
+            "persist": False,
+            "retention_days": 7,
+        },
         "messages": {
             "welcome": "你好，我是 HR 助手：请假、报销都能办。",
             "empty_input": "请描述一下你要办什么。",
@@ -329,6 +335,8 @@ def test_generated_file_loads_through_config_layer(tmp_path, monkeypatch):
     assert cfg.inject_for("submit_expense") == ["applicant"]
     assert cfg.session.scope == "group"
     assert cfg.session.max_turns == 5
+    assert cfg.session.persist is False
+    assert cfg.session.retention_days == 7
     assert cfg.messages.welcome == "你好，我是 HR 助手：请假、报销都能办。"
     assert cfg.messages.progress_for("submit_leave") == "正在提交请假..."
     assert cfg.messages.progress_for("unknown") == "正在处理..."

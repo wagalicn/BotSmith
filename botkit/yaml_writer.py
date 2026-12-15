@@ -347,12 +347,19 @@ def _dump_session(values: dict[str, Any]) -> list[str]:
         "scope 决定谁跟谁共享对话历史，可选 " + " / ".join(VALID_SESSION_SCOPES) + "\n"
         "  group_user 群内按人隔离（多数场景）\n"
         "  group      整群共享一份\n"
-        "  user       同一个人跨所有会话共享",
+        "  user       同一个人跨所有会话共享\n"
+        "persist 开着时对话落盘到 Agent 目录下的 sessions/：重启后上下文能恢复，\n"
+        "历史记录保留 retention_days 天（0 = 永久）。关掉就是纯内存，重启即丢。\n"
+        "想要长会话，把 ttl_seconds 调大（空闲多久才忘）；retention_days 不能比它短。",
     )
     lines.append("session:")
     lines.extend(_kv("scope", _get(session, "scope", defaults.scope), 2))
     lines.extend(_kv("max_turns", _get(session, "max_turns", defaults.max_turns), 2))
     lines.extend(_kv("ttl_seconds", _get(session, "ttl_seconds", defaults.ttl_seconds), 2))
+    lines.extend(_kv("persist", _get(session, "persist", defaults.persist), 2))
+    lines.extend(
+        _kv("retention_days", _get(session, "retention_days", defaults.retention_days), 2)
+    )
     return lines
 
 

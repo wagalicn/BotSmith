@@ -3,6 +3,9 @@
 *.env
 !.env.example
 
+# 会话落盘（含用户对话内容），任何 Agent 的都不进 git
+**/sessions/*.db*
+
 # 门户用户表（含密码哈希），不进 git
 users.json
 node_modules/

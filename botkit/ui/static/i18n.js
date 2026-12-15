@@ -260,7 +260,13 @@ const I18N = {
     "session.max_turns_label": "记住最近几轮",
     "session.max_turns_note": "1 轮 = 一问一答。调大会让每次请求携带的历史变长，token 成本上升",
     "session.ttl_label": "多久没说话就忘掉（秒）",
-    "session.ttl_note": "1800 = 半小时",
+    "session.ttl_note": "1800 = 半小时。想要长会话就调大，比如 86400 = 一天",
+    "session.persist_label": "对话落盘（重启后能接着聊）",
+    "session.persist_desc":
+      "开着：对话保存在本 Agent 目录下的 sessions/ 里，重启后还没过期的上下文会恢复，历史记录也会保留。" +
+      "关掉：只存在内存里，重启即丢，不写任何文件。里面是用户的对话内容，不要提交到 git。",
+    "session.retention_label": "历史记录保留天数",
+    "session.retention_note": "超过的自动清掉。0 = 永久保留。不能比上面的「多久没说话就忘掉」短",
 
     // ---- 文案 ----
     "messages.h2": "文案",
@@ -662,7 +668,13 @@ const I18N = {
     "session.max_turns_label": "How many recent turns to remember",
     "session.max_turns_note": "1 turn = one Q&A. Raising it lengthens the history carried per request, increasing token cost",
     "session.ttl_label": "Forget after how long idle (seconds)",
-    "session.ttl_note": "1800 = half an hour",
+    "session.ttl_note": "1800 = half an hour. Raise it for long sessions, e.g. 86400 = one day",
+    "session.persist_label": "Save conversations to disk (resume after a restart)",
+    "session.persist_desc":
+      "On: conversations are saved under this Agent's sessions/ directory; context that has not expired is restored after a restart, and the history is kept. " +
+      "Off: memory only, lost on restart, nothing is written to disk. It holds users' conversation content, so do not commit it to git.",
+    "session.retention_label": "Days to keep history records",
+    "session.retention_note": "Older records are removed automatically. 0 = keep forever. Cannot be shorter than the idle time above",
 
     // ---- copy ----
     "messages.h2": "Copy",

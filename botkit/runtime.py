@@ -489,7 +489,7 @@ def build_pipeline(config: BotConfig) -> tuple[MessagePipeline, BotEngine]:
     mcp = McpToolClient(config.mcp.servers)
     backend = create_backend(config.llm)
     engine = BotEngine(config, mcp, backend, hooks=hooks)
-    sessions = SessionStore.from_config(config.session)
+    sessions = SessionStore.from_config(config.session, bot_dir=config.bot_dir)
     usage_store = UsageStore.from_config(config.bot_dir)
     return MessagePipeline(config, engine, sessions, hooks, usage_store), engine
 

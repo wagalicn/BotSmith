@@ -239,6 +239,11 @@ class SessionConfig:
     scope: str = "group_user"
     max_turns: int = 10
     ttl_seconds: int = 1800
+    # 会话落盘：开着时，上下文重启后能恢复，历史记录也会保留在 Agent 目录下的
+    # sessions/ 里。关掉就退回纯内存（重启即丢，不写任何文件）。
+    persist: bool = True
+    # 落盘的历史记录保留多少天，超过的被清掉。0 = 永久保留。
+    retention_days: int = 30
 
 
 @dataclass
@@ -962,15 +967,58 @@ def _parse_session(raw: Any) -> SessionConfig:
     data = _as_dict(raw, "session")
     if not data:
         return SessionConfig()
-    _reject_unknown(data, {"scope", "max_turns", "ttl_seconds"}, "session")
+    _reject_unknown(
+        data,
+        {"scope", "max_turns", "ttl_seconds", "persist", "retention_days"},
+        "session",
+    )
+    defaults = SessionConfig()
+
+    persist = data.get("persist")
+    if persist is None:
+        persist = defaults.persist
+    elif not isinstance(persist, bool):
+        raise ConfigError(_m(
+            f"session.persist 应该是 true 或 false，当前是 {type(persist).__name__}",
+            f"session.persist should be true or false, but is {type(persist).__name__}",
+        ))
+
+    # retention_days 允许 0（永久保留），所以不能用要求大于 0 的 _opt_int
+    retention = data.get("retention_days")
+    if retention is None:
+        retention = defaults.retention_days
+    elif isinstance(retention, bool) or not isinstance(retention, int):
+        raise ConfigError(_m(
+            f"session.retention_days 应该是整数，当前是 {type(retention).__name__}",
+            f"session.retention_days should be an integer, but is {type(retention).__name__}",
+        ))
+    elif retention < 0:
+        raise ConfigError(_m(
+            f"session.retention_days 不能是负数，当前是 {retention}（0 表示永久保留）",
+            f"session.retention_days cannot be negative, but is {retention} (0 means keep forever)",
+        ))
+
+    ttl_seconds = _opt_int(data, "ttl_seconds", "session", defaults.ttl_seconds)
+    # 记录保留期比上下文空闲过期还短，恢复出来的上下文会被清理悄悄截断。提前报错。
+    if persist and retention and retention * 86400 < ttl_seconds:
+        raise ConfigError(_m(
+            f"session.retention_days（{retention} 天）不能短于 session.ttl_seconds"
+            f"（{ttl_seconds} 秒）：记录比上下文先被清掉，重启后恢复的上下文会不完整",
+            f"session.retention_days ({retention} days) cannot be shorter than "
+            f"session.ttl_seconds ({ttl_seconds} s): records would be purged before the "
+            f"context expires, so the context restored after a restart would be incomplete",
+        ))
+
     return SessionConfig(
         scope=_one_of(
             (_opt_str(data, "scope", "session", "group_user") or "group_user"),
             VALID_SESSION_SCOPES,
             "session.scope",
         ),
-        max_turns=_opt_int(data, "max_turns", "session", 10),
-        ttl_seconds=_opt_int(data, "ttl_seconds", "session", 1800),
+        max_turns=_opt_int(data, "max_turns", "session", defaults.max_turns),
+        ttl_seconds=ttl_seconds,
+        persist=persist,
+        retention_days=retention,
     )
 
 
@@ -1569,6 +1617,14 @@ def config_summary(cfg: BotConfig) -> str:
     lines.append(f"  隔离粒度       : {cfg.session.scope}")
     lines.append(f"  保留轮数       : {cfg.session.max_turns}")
     lines.append(f"  空闲过期(秒)   : {cfg.session.ttl_seconds}")
+    if cfg.session.persist:
+        keep = (
+            "永久" if cfg.session.retention_days == 0
+            else f"{cfg.session.retention_days} 天"
+        )
+        lines.append(f"  会话落盘       : 开（重启可恢复，记录保留 {keep}）")
+    else:
+        lines.append("  会话落盘       : 关（重启即丢）")
     lines.append("")
     lines.append("[文案]")
     lines.append(f"  重置关键词     : {'、'.join(cfg.messages.reset_keywords) or '(无)'}")
@@ -1672,6 +1728,14 @@ def _config_summary_en(cfg: BotConfig) -> str:
     lines.append(f"  scope         : {cfg.session.scope}")
     lines.append(f"  max turns     : {cfg.session.max_turns}")
     lines.append(f"  idle ttl (s)  : {cfg.session.ttl_seconds}")
+    if cfg.session.persist:
+        keep = (
+            "forever" if cfg.session.retention_days == 0
+            else f"{cfg.session.retention_days} days"
+        )
+        lines.append(f"  persistence   : on (restored after restart, records kept {keep})")
+    else:
+        lines.append("  persistence   : off (lost on restart)")
     lines.append("")
     lines.append("[Copy]")
     lines.append(f"  reset keywords: {', '.join(cfg.messages.reset_keywords) or '(none)'}")
