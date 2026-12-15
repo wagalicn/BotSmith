@@ -109,7 +109,8 @@ GET  http://<服务器IP>:<port>/.well-known/agent-card.json   # Agent 名片，
 
 已经内置、你不用操心的部分：
 
-- **多轮上下文**：按会话隔离可配，超轮次自动截断，空闲过期回收
+- **多轮上下文**：按会话隔离可配，超轮次自动截断，空闲过期回收；
+  默认落盘（SQLite），**重启后没过期的上下文自动恢复**，历史记录按天数保留，可在 `session.persist` 关闭
 - **身份防伪造**：`identity.inject` 用可信身份覆盖模型编造的工号，
   并同步回上下文，模型不会照着被否掉的记录回答用户
 - **工具白名单**：服务端有几十个工具时，只把这个 Agent 用得到的那几个交给模型
@@ -193,7 +194,7 @@ bot-demo/
 │   ├── engine.py             # function calling 循环、身份注入
 │   ├── llm/                  # 三个 LLM 后端（openai / aiohttp / anthropic）
 │   ├── mcp_client.py         # MCP 连接、工具过滤、连接复用
-│   ├── session.py            # 多轮上下文
+│   ├── session.py            # 多轮上下文（内存实现 + SQLite 落盘实现）
 │   ├── hooks.py              # 扩展点加载
 │   ├── runtime.py            # 消息流程 + 企微长连接 + chat 接口并存
 │   ├── api_server.py         # 对外 chat HTTP 接口（POST /chat, GET /health, GET /.well-known/agent-card.json）

@@ -1114,6 +1114,28 @@ function renderSession() {
       type: "number",
       narrow: true,
       note: t("session.ttl_note"),
+    }),
+    el("div", { class: "row" }, [
+      el("input", {
+        type: "checkbox",
+        id: "session-persist",
+        checked: !!getPath(state.values, "session.persist", true),
+        onchange: (e) => {
+          setPath(state.values, "session.persist", e.target.checked);
+          markDirty();
+        },
+      }),
+      el("label", { for: "session-persist", style: "font-weight:600;margin:0" }, [
+        el("span", { text: t("session.persist_label") }),
+      ]),
+    ]),
+    el("p", { class: "desc", text: t("session.persist_desc") }),
+    textField({
+      path: "session.retention_days",
+      label: t("session.retention_label"),
+      type: "number",
+      narrow: true,
+      note: t("session.retention_note"),
     })
   );
 }

@@ -64,6 +64,8 @@ When something is misconfigured, `python -m botkit validate <bot dir>` points ou
 | `session.scope` | no | `group_user` | Who shares context with whom |
 | `session.max_turns` | no | `10` | How many recent turns to keep |
 | `session.ttl_seconds` | no | `1800` | How long until idle context is forgotten |
+| `session.persist` | no | `true` | Save conversations to disk: restore context after a restart and keep history; `false` = memory only |
+| `session.retention_days` | no | `30` | Days to keep saved history records, `0` = forever |
 | `messages.*` | no | see below | Various copy |
 | `hooks.file` | no | auto-finds `hooks.py` | Code extension points |
 | `logging.level` | no | `INFO` | Log level |
@@ -717,9 +719,15 @@ session:
   scope: group_user
   max_turns: 10
   ttl_seconds: 1800
+  persist: true
+  retention_days: 30
 ```
 
-Context lives in process memory, lost on restart. Enough for a WeCom Agent —— context is inherently short-lived.
+By default conversations are saved to disk under the Agent directory's `sessions/`, so **context that has not
+expired is restored after a restart** and you can carry on; the history is also kept (see `persist` below).
+Turn `persist` off for memory only, lost on restart.
+
+For longer sessions: raise `ttl_seconds` (how long idle before forgetting), and `max_turns` if needed.
 
 ### scope
 
@@ -740,7 +748,42 @@ Raising it has a token cost to watch: every turn sends the full history to the m
 
 ### ttl_seconds
 
-How long until an idle session is forgotten. It's also the memory-reclamation mechanism.
+How long until an idle session is forgotten (default 1800 s, half an hour). It's also the memory-reclamation mechanism.
+
+Speaking after this time starts a new conversation, and the earlier context is no longer sent to the model;
+but if `persist` is on, the old records stay on disk until they pass `retention_days`.
+To carry on across days, raise it, e.g. `86400` (one day).
+
+### persist
+
+Switch for saving conversations to disk, default `true`.
+
+| | On (`true`) | Off (`false`) |
+|---|---|---|
+| After a restart | context that has not expired is restored, carry on | all context is lost |
+| History records | kept on disk for `retention_days` days | not kept |
+| Files written | `<Agent dir>/sessions/sessions.db` | none |
+
+- **Reset words such as "start over"**: the current context is cleared and the model no longer sees earlier
+  messages; the records are **not** deleted, only a "cleared here" marker is added, so a restart will not restore
+  a conversation that was already cleared. Records are removed automatically after `retention_days`.
+- The file holds users' conversation content, so **do not commit it to git** (the repository's `.gitignore`
+  already excludes `sessions/*.db*`). On POSIX systems the `sessions/` directory is restricted to its owner (best effort).
+- Any problem with the saved file (full disk, locked file, corruption) **does not affect replies**: it is only
+  logged, and that turn is not saved. If the file cannot be opened or is corrupt at startup, an ERROR is logged and
+  the Agent runs memory-only.
+- **Single process only**: several processes of the same Agent each keep their own context in memory and do not
+  share it (multi-instance deployment is a separate item, see TODO).
+- Conversation previews on the config page are not saved.
+
+### retention_days
+
+How many days saved history records are kept, default `30`; older ones are removed automatically (once at
+startup, then at most once an hour). `0` = keep forever.
+
+It cannot be shorter than `ttl_seconds` converted to days (otherwise records are purged before the context
+expires, and the context restored after a restart would be incomplete); `validate` reports an error if it is.
+Not checked when `persist: false`.
 
 ---
 

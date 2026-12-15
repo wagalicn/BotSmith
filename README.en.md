@@ -109,7 +109,9 @@ See the [pipeline description in the Configuration Reference](docs/configuration
 
 Built in, so you don't have to worry about it:
 
-- **Multi-turn context**: isolation by session is configurable, auto-truncation beyond the turn limit, idle expiration and recycling
+- **Multi-turn context**: isolation by session is configurable, auto-truncation beyond the turn limit, idle expiration and recycling;
+  saved to disk by default (SQLite), so **context that has not expired is restored after a restart** and history is kept
+  for a configurable number of days; turn it off with `session.persist`
 - **Anti-spoofing identity**: `identity.inject` overrides any employee ID the model fabricates with a trusted identity,
   and syncs it back to the context, so the model won't answer users based on rejected records
 - **Tool whitelist**: when the server has dozens of tools, only hand the model the few this Agent actually needs
@@ -194,7 +196,7 @@ bot-demo/
 │   ├── engine.py             # function-calling loop, identity injection
 │   ├── llm/                  # the three LLM backends (openai / aiohttp / anthropic)
 │   ├── mcp_client.py         # MCP connections, tool filtering, connection reuse
-│   ├── session.py            # multi-turn context
+│   ├── session.py            # multi-turn context (in-memory + SQLite-backed stores)
 │   ├── hooks.py              # extension point loading
 │   ├── runtime.py            # message pipeline + WeCom long connection + chat API coexistence
 │   ├── api_server.py         # external chat HTTP API (POST /chat, GET /health, GET /.well-known/agent-card.json)
