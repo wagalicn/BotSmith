@@ -363,6 +363,14 @@ function renderLlm() {
       note: t("llm.rounds_note"),
     }),
     textField({
+      path: "llm.max_tool_result_chars",
+      label: t("llm.result_cap_label"),
+      type: "number",
+      narrow: true,
+      placeholder: "20000",
+      note: t("llm.result_cap_note"),
+    }),
+    textField({
       path: "llm.max_tokens",
       label: t("llm.max_tokens_label"),
       type: "number",
@@ -454,6 +462,147 @@ function ensureServers() {
 function renderTools() {
   renderServerList();
   renderToolPicker();
+  renderLocalTools();
+}
+
+// 框架自带的本地工具。名字以后端 options.valid.local_tools 为准，取不到时用这份兜底
+const LOCAL_TOOL_FALLBACK = ["write_text_file", "read_text_file", "list_files"];
+
+function localToolNames() {
+  const fromServer = state.options?.valid?.local_tools;
+  return Array.isArray(fromServer) && fromServer.length ? fromServer : LOCAL_TOOL_FALLBACK;
+}
+
+function currentLocalEnabled() {
+  const list = getPath(state.values, "local_tools.enabled", []);
+  return Array.isArray(list) ? list : [];
+}
+
+/** 勾选/取消一个本地工具。全部取消时整段 local_tools 删掉，bot.yaml 保持干净。 */
+function toggleLocalTool(name, on) {
+  const enabled = new Set(currentLocalEnabled());
+  if (on) enabled.add(name);
+  else enabled.delete(name);
+  // 按固定顺序写回，避免勾选顺序不同导致配置文件来回变
+  const ordered = localToolNames().filter((n) => enabled.has(n));
+  if (!ordered.length) {
+    delete state.values.local_tools;
+  } else {
+    setPath(state.values, "local_tools.enabled", ordered);
+  }
+  markDirty();
+  render();
+}
+
+function checkboxField({ path, label, note: noteText, fallback }) {
+  const checked = !!getPath(state.values, path, fallback);
+  const input = el("input", {
+    type: "checkbox",
+    id: "f-" + path.replace(/\./g, "-"),
+    checked,
+    onchange: (e) => {
+      setPath(state.values, path, e.target.checked);
+      markDirty();
+    },
+  });
+  const row = el("div", { class: "row" }, [
+    input,
+    el("label", { for: input.id, style: "font-weight:600;margin:0" }, [
+      el("span", { text: label }),
+    ]),
+  ]);
+  const field = el("div", { class: "field" }, [row]);
+  if (noteText) field.append(el("p", { class: "field-note", text: noteText }));
+  return field;
+}
+
+/** 本地工具：勾选启用哪些，启用后再显示工作目录、大小、保留期、会话隔离。 */
+function renderLocalTools() {
+  const box = $("#local-tools-fields");
+  if (!box) return;
+  box.replaceChildren();
+
+  const enabled = new Set(currentLocalEnabled());
+  const labels = {
+    write_text_file: t("tools.local_write"),
+    read_text_file: t("tools.local_read"),
+    list_files: t("tools.local_list"),
+  };
+  for (const name of localToolNames()) {
+    const input = el("input", {
+      type: "checkbox",
+      id: "local-tool-" + name,
+      checked: enabled.has(name),
+      onchange: (e) => toggleLocalTool(name, e.target.checked),
+    });
+    box.append(
+      el("div", { class: "row" }, [
+        input,
+        el("label", { for: input.id, style: "margin:0" }, [
+          el("span", { class: "tool-call-name", text: name }),
+          el("span", { text: " — " + (labels[name] || "") }),
+        ]),
+      ])
+    );
+  }
+
+  if (!enabled.size) return;
+
+  box.append(
+    textField({
+      path: "local_tools.workdir",
+      label: t("tools.local_workdir_label"),
+      placeholder: "files",
+      note: t("tools.local_workdir_note"),
+    }),
+    textField({
+      path: "local_tools.max_file_bytes",
+      label: t("tools.local_max_bytes_label"),
+      type: "number",
+      narrow: true,
+      placeholder: "5242880",
+      note: t("tools.local_max_bytes_note"),
+    }),
+    textField({
+      path: "local_tools.max_upload_files",
+      label: t("tools.local_upload_files_label"),
+      type: "number",
+      narrow: true,
+      placeholder: "5",
+      note: t("tools.local_upload_files_note"),
+    }),
+    textField({
+      path: "local_tools.max_upload_total_bytes",
+      label: t("tools.local_upload_total_label"),
+      type: "number",
+      narrow: true,
+      placeholder: "20971520",
+      note: t("tools.local_upload_total_note"),
+    }),
+    textField({
+      path: "local_tools.max_workspace_bytes",
+      label: t("tools.local_workspace_label"),
+      type: "number",
+      narrow: true,
+      placeholder: "52428800",
+      note: t("tools.local_workspace_note"),
+    }),
+    textField({
+      path: "local_tools.retention_days",
+      label: t("tools.local_retention_label"),
+      type: "number",
+      narrow: true,
+      placeholder: "7",
+      note: t("tools.local_retention_note"),
+    }),
+    checkboxField({
+      path: "local_tools.session_isolation",
+      label: t("tools.local_isolation_label"),
+      note: t("tools.local_isolation_note"),
+      fallback: true,
+    }),
+    note("", t("tools.local_download_hint"))
+  );
 }
 
 /** MCP 服务端管理：增删改每个服务端的 name / url / 身份头 */
@@ -928,72 +1077,7 @@ function updatePromptMeta() {
   });
 }
 
-/** 极简 Markdown 渲染：够看提示词排版就行，不追求完整规范 */
-function renderMarkdown(src) {
-  const escape = (s) =>
-    s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-
-  const lines = (src || "").split("\n");
-  const html = [];
-  let inList = false;
-  let inCode = false;
-
-  const closeList = () => {
-    if (inList) {
-      html.push("</ul>");
-      inList = false;
-    }
-  };
-
-  for (const raw of lines) {
-    if (raw.trim().startsWith("```")) {
-      if (inCode) {
-        html.push("</pre>");
-        inCode = false;
-      } else {
-        closeList();
-        html.push("<pre>");
-        inCode = true;
-      }
-      continue;
-    }
-    if (inCode) {
-      html.push(escape(raw));
-      continue;
-    }
-
-    const heading = raw.match(/^(#{1,6})\s+(.*)$/);
-    if (heading) {
-      closeList();
-      const level = heading[1].length;
-      html.push(`<h${level}>${inline(escape(heading[2]))}</h${level}>`);
-      continue;
-    }
-
-    const item = raw.match(/^\s*(?:[-*]|\d+\.)\s+(.*)$/);
-    if (item) {
-      if (!inList) {
-        html.push("<ul>");
-        inList = true;
-      }
-      html.push(`<li>${inline(escape(item[1]))}</li>`);
-      continue;
-    }
-
-    closeList();
-    if (raw.trim() === "") html.push("");
-    else html.push(`<p>${inline(escape(raw))}</p>`);
-  }
-  closeList();
-  if (inCode) html.push("</pre>");
-  return html.join("\n");
-
-  function inline(s) {
-    return s
-      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
-      .replace(/`([^`]+)`/g, "<code>$1</code>");
-  }
-}
+// Markdown 渲染在 markdown.js 里（renderMarkdown），聊天气泡和提示词预览共用。
 
 function renderPromptPreview() {
   const box = $("#prompt-rendered");
@@ -1093,8 +1177,42 @@ function buildPromptSuggestions(report, itemLabel, itemHint) {
 
 // ---------------------------------------------------------------- 会话
 
+/** 当前会话模式的默认值（后端 options.session_presets 给的；取不到时按群机器人） */
+function sessionPreset(mode) {
+  const presets = state.options?.session_presets || {};
+  return presets[mode] || presets.group || {};
+}
+
+/** 会话模式：切换时把轮数、空闲时间、上下文预算等填成该模式的默认值，用户之后可以再改 */
+function sessionModeField() {
+  const current = getPath(state.values, "session.mode", "group");
+  const choices = optionChoices("session_modes");
+  const select = el("select", {
+    id: "f-session-mode",
+    onchange: (e) => {
+      const mode = e.target.value;
+      setPath(state.values, "session.mode", mode);
+      for (const [key, value] of Object.entries(sessionPreset(mode))) {
+        setPath(state.values, "session." + key, value);
+      }
+      markDirty();
+      render();
+    },
+  });
+  for (const choice of choices) {
+    select.append(
+      el("option", { value: choice.value, selected: current === choice.value, text: choice.label })
+    );
+  }
+  const active = choices.find((c) => c.value === current);
+  return wrap(select, t("session.mode_label"), t("session.mode_note"), active?.note);
+}
+
 function renderSession() {
+  const mode = getPath(state.values, "session.mode", "group");
+  const preset = sessionPreset(mode);
   $("#session-fields").replaceChildren(
+    sessionModeField(),
     selectField({
       path: "session.scope",
       label: t("session.scope_label"),
@@ -1136,6 +1254,28 @@ function renderSession() {
       type: "number",
       narrow: true,
       note: t("session.retention_note"),
+    }),
+    el("h3", { text: t("session.long_h3") }),
+    el("p", { class: "desc", text: t("session.long_desc") }),
+    textField({
+      path: "session.context_tokens",
+      label: t("session.context_tokens_label"),
+      type: "number",
+      narrow: true,
+      placeholder: String(preset.context_tokens ?? 0),
+      note: t("session.context_tokens_note"),
+    }),
+    checkboxField({
+      path: "session.keep_tool_history",
+      label: t("session.keep_tool_history_label"),
+      note: t("session.keep_tool_history_note"),
+      fallback: !!preset.keep_tool_history,
+    }),
+    checkboxField({
+      path: "session.summarize",
+      label: t("session.summarize_label"),
+      note: t("session.summarize_note"),
+      fallback: !!preset.summarize,
     })
   );
 }
@@ -1533,6 +1673,15 @@ function renderApi() {
       }),
     ])
   );
+  // 产出物下载链接用的对外根地址（可选）。填了才会在企微回复里带链接
+  box.append(
+    textField({
+      path: "api.public_base_url",
+      label: t("api.base_url_label"),
+      placeholder: "https://agent.example.com",
+      note: t("api.base_url_note"),
+    })
+  );
 
   // 调用示例 + 启动说明（注释用英文占位，示例内容是技术文本，保持原样）
   const port = getPath(state.values, "api.port", 9000);
@@ -1546,6 +1695,7 @@ function renderApi() {
     `Content-Type: application/json\n\n` +
     `{"message": "check my expense status", "user": "L220104", "session_id": "conv-1"}\n\n` +
     `# response: {"reply": "...", "kind": "llm", "session_id": "conv-1"}\n` +
+    `# files made this turn add: "artifacts": [{"name", "size", "description", "url", "expires_at"}]\n` +
     `# health:   GET http://<server-ip>:${port}/health`;
   box.append(example);
 }
@@ -1782,6 +1932,19 @@ function renderPreview() {
       box.append(note("bad", turn.text));
       continue;
     }
+    if (turn.role === "upload") {
+      // 用户上传的文件：每个一行，改过名、转过编码的要说明
+      const lines = turn.files.map((f) => {
+        let line = "📎 " + t("preview.uploaded") + " " + f.name + " (" + fmtBytes(f.size) + ")";
+        if (f.renamed_from) line += " · " + t("preview.renamed", { name: f.renamed_from });
+        if (f.converted_from) line += " · " + t("preview.converted", { enc: f.converted_from });
+        return line;
+      });
+      box.append(
+        el("div", { class: "chat-bubble user", style: "white-space:pre-wrap", text: lines.join("\n") })
+      );
+      continue;
+    }
     // assistant turn: 工具轨迹 + 最终回复
     if (turn.tools && turn.tools.length) {
       const trace = el("div", { class: "chat-trace" });
@@ -1806,7 +1969,31 @@ function renderPreview() {
     }
     // 流式刚开始、还没来文本时 text 为空，不渲染空气泡
     if (turn.text) {
-      box.append(el("div", { class: "chat-bubble bot", text: turn.text }));
+      // 回复按 Markdown 渲染（标题、列表、表格、代码块等）。renderMarkdown 会先转义再拼标签，
+      // 流式输出时每来一段就整体重渲，没写完的代码块、表格也不会出错
+      const bubble = el("div", { class: "chat-bubble bot md" });
+      bubble.innerHTML = renderMarkdown(turn.text);
+      box.append(bubble);
+    }
+    // 本轮产出物：每个一个下载按钮。预览清空或关闭页面后失效
+    if (turn.artifacts && turn.artifacts.length) {
+      const list = el("div", { class: "chat-artifacts" }, [
+        el("div", { class: "tool-call-label", text: t("preview.artifacts") }),
+      ]);
+      for (const a of turn.artifacts) {
+        const label =
+          "⬇ " + a.name + " (" + fmtBytes(a.size) + ")" + (a.description ? " · " + a.description : "");
+        list.append(
+          el("button", {
+            type: "button",
+            class: "btn artifact-btn",
+            text: label,
+            onclick: () => downloadPreviewArtifact(a),
+          })
+        );
+      }
+      list.append(el("div", { class: "hint", text: t("preview.artifacts_note") }));
+      box.append(list);
     }
   }
 
@@ -1818,6 +2005,48 @@ function renderPreview() {
   }
 
   box.scrollTop = box.scrollHeight;
+}
+
+/**
+ * 预览里上传文件。存到预览身份对应会话的工作目录，下一轮对话时模型会在产出物清单里看到。
+ * 身份字段要先于文件放进表单：服务端流式读取，读到文件时必须已经知道存到哪个会话。
+ * 不要自己设 Content-Type，浏览器要带上 multipart 的 boundary。
+ */
+async function uploadPreviewFiles(files) {
+  if (state.preview.busy || !state.current || !files.length) return;
+  state.preview.busy = true;
+  renderPreview();
+  try {
+    const form = new FormData();
+    form.append("identity", $("#preview-identity").value.trim());
+    for (const f of files) form.append("files", f, f.name);
+    const resp = await fetch(
+      `/api/bots/${encodeURIComponent(state.current)}/preview/upload`,
+      {
+        method: "POST",
+        headers: {
+          "Accept-Language": getLang() === "en" ? "en" : "zh",
+          "X-Botkit-Token": UI_TOKEN,
+        },
+        body: form,
+      }
+    );
+    if (!resp.ok) {
+      let msg = `HTTP ${resp.status}`;
+      try {
+        const err = await resp.json();
+        if (err && err.error) msg = err.error;
+      } catch (_) { /* 保留 HTTP 状态码 */ }
+      throw new Error(msg);
+    }
+    const data = await resp.json();
+    state.preview.turns.push({ role: "upload", files: data.files || [] });
+  } catch (e) {
+    state.preview.turns.push({ role: "error", text: e.message });
+  } finally {
+    state.preview.busy = false;
+    renderPreview();
+  }
 }
 
 async function sendPreview() {
@@ -1887,6 +2116,10 @@ async function sendPreview() {
         ensureTurn();
         turn.tools.push(data);
         renderPreview();
+      } else if (event === "artifacts") {
+        ensureTurn();
+        turn.artifacts = Array.isArray(data.artifacts) ? data.artifacts : [];
+        renderPreview();
       } else if (event === "error") {
         state.preview.turns.push({ role: "error", text: data.message || "出错了" });
         renderPreview();
@@ -1947,10 +2180,69 @@ async function readSse(resp, cb) {
 }
 
 function clearPreview() {
+  // 先让这个 Agent 预览里发出去的下载 token 失效，再清界面
+  if (state.current) revokePreviewArtifacts(state.current, false);
   if (state.current) delete state.previews[state.current];
   state.preview = { history: [], turns: [], busy: false };
   renderPreview();
 }
+
+function fmtBytes(n) {
+  if (n < 1024) return n + " B";
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+  return (n / 1024 / 1024).toFixed(1) + " MB";
+}
+
+/**
+ * 通知后端让某个 Agent 预览的下载 token 失效。
+ * keepalive：页面关闭的瞬间发出的请求也能送达（sendBeacon 带不了会话 token 头，所以不用它）。
+ */
+function revokePreviewArtifacts(name, keepalive) {
+  try {
+    fetch(`/api/bots/${encodeURIComponent(name)}/preview/reset`, {
+      method: "POST",
+      keepalive,
+      headers: { "Content-Type": "application/json", "X-Botkit-Token": UI_TOKEN },
+      body: "{}",
+    }).catch(() => {});
+  } catch (_) { /* 尽力而为：失败了最多是 token 多活到配置页进程退出 */ }
+}
+
+/** 下载预览产出物：带会话 token 取回内容，再用 blob 触发浏览器保存。 */
+async function downloadPreviewArtifact(a) {
+  try {
+    const resp = await fetch(
+      `/api/bots/${encodeURIComponent(state.current)}/preview/artifact/${encodeURIComponent(a.token)}`,
+      {
+        headers: {
+          "Accept-Language": getLang() === "en" ? "en" : "zh",
+          "X-Botkit-Token": UI_TOKEN,
+        },
+      }
+    );
+    if (!resp.ok) {
+      let msg = `HTTP ${resp.status}`;
+      try {
+        const err = await resp.json();
+        if (err && err.error) msg = err.error;
+      } catch (_) { /* 保留 HTTP 状态码 */ }
+      throw new Error(msg);
+    }
+    const url = URL.createObjectURL(await resp.blob());
+    const link = el("a", { href: url, download: a.name });
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  } catch (e) {
+    alert(e.message);
+  }
+}
+
+// 关闭或刷新页面时，让所有预览发出去的下载 token 失效
+window.addEventListener("pagehide", () => {
+  for (const name of Object.keys(state.previews)) revokePreviewArtifacts(name, true);
+});
 
 // ---------------------------------------------------------------- 用量
 
@@ -2481,6 +2773,12 @@ async function init() {
   // 预览测试
   $("#btn-preview-send").addEventListener("click", sendPreview);
   $("#btn-preview-clear").addEventListener("click", clearPreview);
+  $("#btn-preview-upload").addEventListener("click", () => $("#preview-file").click());
+  $("#preview-file").addEventListener("change", (e) => {
+    const picked = Array.from(e.target.files || []);
+    e.target.value = "";  // 允许连续两次选同一个文件
+    uploadPreviewFiles(picked);
+  });
   $("#preview-message").addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();

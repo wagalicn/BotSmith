@@ -111,11 +111,18 @@ GET  http://<服务器IP>:<port>/.well-known/agent-card.json   # Agent 名片，
 
 - **多轮上下文**：按会话隔离可配，超轮次自动截断，空闲过期回收；
   默认落盘（SQLite），**重启后没过期的上下文自动恢复**，历史记录按天数保留，可在 `session.persist` 关闭
+- **两种会话模式**：`session.mode: group` 群机器人（默认）；`chat` 个人对话，像 ChatGPT 一样长上下文：
+  按 token 预算取历史，超出时把早期对话压成滚动摘要，工具调用和结果也记住
 - **身份防伪造**：`identity.inject` 用可信身份覆盖模型编造的工号，
   并同步回上下文，模型不会照着被否掉的记录回答用户
 - **工具白名单**：服务端有几十个工具时，只把这个 Agent 用得到的那几个交给模型
 - **连接复用**：一轮对话内 MCP 只握手一次
 - **多 MCP 服务端**：工具自动路由，一个挂了不影响其他
+- **本地工具**：自带 `write_text_file` / `read_text_file` / `list_files`，在配置里按名启用，
+  可生成 Markdown / HTML 报告；文件只能读写工作目录内，Word / Excel 后续补
+- **工具结果上限**：`llm.max_tool_result_chars`，工具一次返回整张大表也不会撑爆上下文
+- **产出物按需注入与下载**：每个会话独立目录，每轮只把产出物清单拼进上下文，内容按需分段读；
+  `/chat` 和企微回复带签名下载链接（默认 7 天有效，到期自动清理）
 - **进度提示**：工具调用前按工具名推对应文案（企微场景）
 - **异常兜底**：工具失败、模型编造工具名、LLM 挂掉都不会让 Agent 装死
 - **报错可定位**：anyio TaskGroup 的异常组会拆开打，不再是一句
@@ -194,6 +201,7 @@ bot-demo/
 │   ├── engine.py             # function calling 循环、身份注入
 │   ├── llm/                  # 三个 LLM 后端（openai / aiohttp / anthropic）
 │   ├── mcp_client.py         # MCP 连接、工具过滤、连接复用
+│   ├── local_tools.py        # 自带本地工具（文本文件读写，带目录沙箱）
 │   ├── session.py            # 多轮上下文（内存实现 + SQLite 落盘实现）
 │   ├── hooks.py              # 扩展点加载
 │   ├── runtime.py            # 消息流程 + 企微长连接 + chat 接口并存

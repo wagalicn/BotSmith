@@ -292,6 +292,57 @@ code {
 }
 .chat-bubble.busy { color: var(--muted); font-style: italic; }
 
+/* 回复按 Markdown 渲染：HTML 自己管换行，不要沿用气泡的 pre-wrap */
+.chat-bubble.md { white-space: normal; line-height: 1.6; }
+.chat-bubble.md > :first-child { margin-top: 0; }
+.chat-bubble.md > :last-child { margin-bottom: 0; }
+:is(.chat-bubble.md, .rendered-md) h1 { font-size: 18px; margin: 14px 0 6px; }
+:is(.chat-bubble.md, .rendered-md) h2 { font-size: 16px; margin: 12px 0 6px; }
+:is(.chat-bubble.md, .rendered-md) h3 { font-size: 15px; margin: 10px 0 4px; }
+:is(.chat-bubble.md, .rendered-md) h4,
+:is(.chat-bubble.md, .rendered-md) h5,
+:is(.chat-bubble.md, .rendered-md) h6 { font-size: 14px; margin: 8px 0 4px; }
+:is(.chat-bubble.md, .rendered-md) p { margin: 6px 0; }
+:is(.chat-bubble.md, .rendered-md) ul,
+:is(.chat-bubble.md, .rendered-md) ol { margin: 6px 0; padding-left: 24px; }
+:is(.chat-bubble.md, .rendered-md) li { margin: 2px 0; }
+:is(.chat-bubble.md, .rendered-md) li > ul,
+:is(.chat-bubble.md, .rendered-md) li > ol { margin: 2px 0; }
+:is(.chat-bubble.md, .rendered-md) code {
+  background: var(--code-bg);
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 0.92em;
+}
+:is(.chat-bubble.md, .rendered-md) pre {
+  background: var(--code-bg);
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  overflow-x: auto;
+  white-space: pre;
+  margin: 8px 0;
+}
+:is(.chat-bubble.md, .rendered-md) pre code { background: none; padding: 0; font-size: 13px; }
+:is(.chat-bubble.md, .rendered-md) blockquote {
+  margin: 8px 0;
+  padding: 2px 12px;
+  border-left: 3px solid var(--border);
+  color: var(--muted);
+}
+:is(.chat-bubble.md, .rendered-md) hr { border: 0; border-top: 1px solid var(--border); margin: 12px 0; }
+:is(.chat-bubble.md, .rendered-md) a { color: var(--accent); text-decoration: underline; }
+:is(.chat-bubble.md, .rendered-md) .md-table { overflow-x: auto; margin: 8px 0; }
+:is(.chat-bubble.md, .rendered-md) table { border-collapse: collapse; font-size: 13px; }
+:is(.chat-bubble.md, .rendered-md) th,
+:is(.chat-bubble.md, .rendered-md) td {
+  border: 1px solid var(--border);
+  padding: 4px 10px;
+  text-align: left;
+  vertical-align: top;
+}
+:is(.chat-bubble.md, .rendered-md) th { background: var(--code-bg); font-weight: 600; }
+
 .chat-trace { margin: 4px 0; }
 .tool-call {
   border: 1px solid #e0e6ef;
@@ -645,3 +696,14 @@ dialog label { display: block; font-weight: 600; margin-bottom: 4px; }
   color: var(--err);
   background: var(--err-bg);
 }
+
+/* 预览：本轮产出物下载 */
+.chat-artifacts { margin: 6px 0 10px; }
+.chat-artifacts .artifact-btn {
+  display: block;
+  margin: 4px 0;
+  text-align: left;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.chat-artifacts .hint { color: var(--muted); font-size: 11px; margin-top: 4px; }

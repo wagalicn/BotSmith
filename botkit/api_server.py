@@ -31,15 +31,19 @@ pipeline)，往这个 app 上挂它特有的路由（比如某个 bot 的结构�
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import logging
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import quote
 
 from aiohttp import web
 
+from botkit import artifact_links
 from botkit.agent_card import CARD_PATH, build_agent_card
+from botkit.artifact_links import ARTIFACT_ROUTE, ARTIFACT_ROUTE_NAME
 from botkit.config import (
     BotConfig,
     get_message_lang,
@@ -112,7 +116,9 @@ async def api_security_middleware(
     )
     try:
         route_name = getattr(request.match_info.route, "name", None)
-        if route_name != HEALTH_ROUTE_NAME:
+        # 产出物下载链接自带签名（含到期时间），签名就是凭证，所以不再要 Bearer token；
+        # 签名在 handler 里校验，校验不过一律拒绝。
+        if route_name not in (HEALTH_ROUTE_NAME, ARTIFACT_ROUTE_NAME):
             cfg: BotConfig = request.app[CONFIG]
             unauthorized = check_auth(request, cfg)
             if unauthorized is not None:
@@ -230,11 +236,98 @@ async def _handle_chat(request: web.Request) -> web.Response:
                 status=500,
             )
 
-        return web.json_response(
-            {"reply": reply.text, "kind": reply.kind, "session_id": session_id}
-        )
+        result: dict[str, Any] = {
+            "reply": reply.text,
+            "kind": reply.kind,
+            "session_id": session_id,
+        }
+        if reply.artifacts:
+            result["artifacts"] = _artifact_items(request, reply.artifacts, "/chat")
+        return web.json_response(result)
     finally:
         reset_message_lang(token)
+
+
+def _request_base(request: web.Request, route: str) -> str:
+    """由本次请求推出这个 Agent 的根地址（含网关前缀）。route 是本请求命中的路由，如 /chat。"""
+    path = request.rel_url.raw_path
+    prefix = path[: -len(route)] if path.endswith(route) else ""
+    return f"{request.scheme}://{request.host}{prefix}"
+
+
+def _artifact_items(
+    request: web.Request, artifacts: list[dict[str, Any]], route: str
+) -> list[dict[str, Any]]:
+    """本轮产出物 -> 对外返回的条目（带签名下载链接）。"""
+    cfg: BotConfig = request.app[CONFIG]
+    base = cfg.api.public_base_url or _request_base(request, route)
+    return artifact_links.with_links(cfg, artifacts, base)
+
+
+def _content_disposition(name: str) -> str:
+    """附件头：ASCII 兜底名 + RFC 5987 的 UTF-8 名，中文文件名在各浏览器都能正常保存。"""
+    fallback = (
+        name.encode("ascii", "replace").decode("ascii")
+        .replace('"', "").replace("\\", "").replace("?", "_")
+    )
+    return f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(name, safe='')}"
+
+
+async def _handle_artifact_download(request: web.Request) -> web.StreamResponse:
+    """
+    GET /artifacts/{dir}/{path}?exp=&sig=：下载一个产出物。
+
+    凭证是链接里的签名，不是 Bearer token。校验顺序：签名 -> 有效期 -> 文件。
+    文件这一步任何原因（不存在、不在沙箱内、没登记、过期被清理）都回 404，不区分，
+    不给探测文件是否存在的机会。
+    """
+    cfg: BotConfig = request.app[CONFIG]
+    pipeline: MessagePipeline = request.app[PIPELINE]
+    dir_id = request.match_info["dir_id"]
+    rel = request.match_info["path"]
+
+    status = artifact_links.verify(
+        cfg.api.token,
+        dir_id,
+        rel,
+        request.query.get("exp", ""),
+        request.query.get("sig", ""),
+    )
+    if status == artifact_links.BAD:
+        return web.json_response(
+            {"error": _m("下载链接无效", "Invalid download link")}, status=403
+        )
+    if status == artifact_links.EXPIRED:
+        return web.json_response(
+            {"error": _m("下载链接已过期", "The download link has expired")}, status=410
+        )
+
+    toolbox = getattr(getattr(pipeline.engine, "mcp", None), "local_toolbox", None)
+    target = toolbox.resolve_download(dir_id, rel) if toolbox else None
+    not_found = web.json_response(
+        {"error": _m("文件不存在或已被清理", "The file does not exist or has been cleaned up")},
+        status=404,
+    )
+    if target is None:
+        return not_found
+    try:
+        data = await asyncio.to_thread(target.read_bytes)
+    except OSError:
+        return not_found
+
+    return web.Response(
+        body=data,
+        headers={
+            # 一律当二进制附件下载，浏览器不会在 API 域名下直接渲染 HTML（防止里面的脚本运行）
+            "Content-Type": "application/octet-stream",
+            "Content-Disposition": _content_disposition(target.name),
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+            # URL 里带签名，别让它出现在 Referer 或被缓存
+            "Referrer-Policy": "no-referrer",
+            "Cache-Control": "private, no-store",
+        },
+    )
 
 
 def _wants_sse(request: web.Request) -> bool:
@@ -279,10 +372,15 @@ async def _stream_chat(
         except Exception:
             logger.debug("推送 SSE 进度失败（忽略）", exc_info=True)
 
+    found: list[dict[str, Any]] = []
+
+    async def on_artifacts(items: list[dict[str, Any]]) -> None:
+        found.extend(items)
+
     last_kind = "llm"
     try:
         async for kind, piece in pipeline.handle_stream(
-            frame, on_progress=on_progress, source="api"
+            frame, on_progress=on_progress, source="api", on_artifacts=on_artifacts
         ):
             last_kind = kind
             await resp.write(_sse_event({"delta": piece}))
@@ -292,9 +390,10 @@ async def _stream_chat(
         await resp.write_eof()
         return resp
 
-    await resp.write(
-        _sse_event({"kind": last_kind, "session_id": session_id}, event="done")
-    )
+    done: dict[str, Any] = {"kind": last_kind, "session_id": session_id}
+    if found:
+        done["artifacts"] = _artifact_items(request, found, "/chat")
+    await resp.write(_sse_event(done, event="done"))
     await resp.write_eof()
     return resp
 
@@ -358,6 +457,11 @@ def create_api_app(
     app.router.add_post("/chat", _handle_chat)
     app.router.add_get("/health", _handle_health, name=HEALTH_ROUTE_NAME)
     app.router.add_get(CARD_PATH, _handle_agent_card)
+    app.router.add_get(
+        ARTIFACT_ROUTE + "/{dir_id}/{path:.+}",
+        _handle_artifact_download,
+        name=ARTIFACT_ROUTE_NAME,
+    )
 
     if hooks is not None and hooks.has_routes:
         logger.info("加载 bot 自定义路由（register_routes），前缀=%r", base_path)

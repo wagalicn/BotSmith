@@ -63,8 +63,31 @@ _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 VALID_LLM_CLIENTS = ("openai", "aiohttp", "anthropic")
 VALID_SESSION_SCOPES = ("group_user", "group", "user")
+VALID_SESSION_MODES = ("group", "chat")
+# 会话模式的默认值。只影响 bot.yaml 里没写的项，写了的以写的为准。
+SESSION_PRESETS: dict[str, dict[str, Any]] = {
+    "group": {
+        "max_turns": 10,
+        "ttl_seconds": 1800,
+        "context_tokens": 0,
+        "keep_tool_history": False,
+        "summarize": False,
+    },
+    "chat": {
+        "max_turns": 100,
+        "ttl_seconds": 7 * 86400,
+        "context_tokens": 24000,
+        "keep_tool_history": True,
+        "summarize": True,
+    },
+}
+# context_tokens 不为 0 时的取值范围
+MIN_CONTEXT_TOKENS = 1000
+MAX_CONTEXT_TOKENS = 1_000_000
 VALID_IDENTITY_SOURCES = ("wecom_userid", "hook")
 VALID_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+# 框架自带、可在 local_tools.enabled 里启用的本地工具
+VALID_LOCAL_TOOLS = ("write_text_file", "read_text_file", "list_files")
 
 # 顶层允许的 key，写错会直接报错而不是被静默忽略
 _TOP_LEVEL_KEYS = {
@@ -76,6 +99,7 @@ _TOP_LEVEL_KEYS = {
     "prompt",
     "skills",
     "mcp",
+    "local_tools",
     "identity",
     "session",
     "messages",
@@ -151,6 +175,10 @@ class ApiConfig:
     port: int = 9000
     # 请求头 Authorization: Bearer <token> 的校验值。API 启用时必须配置。
     token: str = ""
+    # 本 Agent 对外可访问的根地址，用来拼产出物下载链接，如 https://agent.example.com。
+    # 网关模式下要带上 Agent 前缀（https://host/my-agent）。留空 = 企微回复里不带链接，
+    # /chat 的返回会按本次请求的主机推一个地址。不要写进仓库，每个部署自己配。
+    public_base_url: str = ""
 
 
 @dataclass
@@ -189,6 +217,9 @@ class LlmConfig:
     client: str = "openai"
     timeout_seconds: float = 60.0
     max_tool_rounds: int = 6
+    # 单个工具结果最多把多少字符交给模型，超出的部分截掉并注明。
+    # 防止一个工具返回整张大表就撑爆上下文、烧掉 token。对所有工具（MCP 和本地）生效。
+    max_tool_result_chars: int = 20000
     # 单次回复最多生成多少 token。None = 不限制（由端点自己的默认值决定）。
     #
     # 各模型上限差异很大（旧 Claude 3 只有 4096，当前 Claude 新模型可到 128000），
@@ -220,6 +251,31 @@ class McpConfig:
 
 
 @dataclass
+class LocalToolsConfig:
+    """
+    框架自带的本地工具（进程内执行，不需要另起 MCP 服务）。
+
+    enabled 为空 = 不启用任何本地工具。文件类工具只能读写 workdir 目录内的文件，
+    workdir 是 Agent 目录下的相对路径，不存在时首次写入会自动创建。
+    """
+
+    enabled: list[str] = field(default_factory=list)
+    workdir: str = "files"
+    # 单个文件读、写、上传的字节上限
+    max_file_bytes: int = 5 * 1024 * 1024
+    # 用户上传：一次最多几个文件、一次合计多少字节
+    max_upload_files: int = 5
+    max_upload_total_bytes: int = 20 * 1024 * 1024
+    # 每个会话目录（关隔离时是整个 workdir）里文件总量的上限，写入、追加、上传都检查
+    max_workspace_bytes: int = 50 * 1024 * 1024
+    # 每个会话一个独立子目录，只能看到自己会话的文件。关闭则所有会话共用 workdir。
+    session_isolation: bool = True
+    # 产出物保留天数，也是下载链接的有效期：超过这个时间没更新的产出物会被清理，
+    # 链接同时失效。清理只动登记在索引里的产出物，不碰别人手放进来的文件。
+    retention_days: int = 7
+
+
+@dataclass
 class IdentityInject:
     """把可信身份强制写进某个工具的某个参数，覆盖 LLM 生成的值"""
 
@@ -236,9 +292,21 @@ class IdentityConfig:
 
 @dataclass
 class SessionConfig:
+    # 会话模式，决定下面几项没写时用哪套默认值（见 SESSION_PRESETS）：
+    #   group 群机器人：只记最近几轮文字，半小时不说话就忘（原来的行为）
+    #   chat  个人对话（类似 ChatGPT）：上下文按 token 预算管理，超出的早期内容
+    #         压成滚动摘要，工具调用和结果也记住，七天不说话才忘
+    mode: str = "group"
     scope: str = "group_user"
     max_turns: int = 10
     ttl_seconds: int = 1800
+    # 每轮带给模型的历史上下文最多约多少 token（估算值）。0 = 不按 token 管，只按 max_turns
+    context_tokens: int = 0
+    # 是否把工具调用和结果也记进历史（下一轮模型知道自己调过什么、拿到过什么）
+    keep_tool_history: bool = False
+    # 历史超过 context_tokens 时，是否把最早的部分让模型压成一段摘要，而不是直接丢掉。
+    # 要求 context_tokens > 0。压缩会额外调一次模型，token 计入本轮用量。
+    summarize: bool = False
     # 会话落盘：开着时，上下文重启后能恢复，历史记录也会保留在 Agent 目录下的
     # sessions/ 里。关掉就退回纯内存（重启即丢，不写任何文件）。
     persist: bool = True
@@ -312,6 +380,8 @@ class BotConfig:
     hooks_file: Path | None
     log_level: str
     prompt_source: str
+    # 本地工具（可选，默认不启用）
+    local_tools: LocalToolsConfig = field(default_factory=LocalToolsConfig)
     # 前置拦截规则（可选，默认无）。命中就直接回固定文案，不进 LLM。
     intercepts: list[Intercept] = field(default_factory=list)
     # 技能：启用且选了文件时，把共享 skill 文档拼进系统提示词。
@@ -564,7 +634,7 @@ def _parse_api(raw: Any) -> ApiConfig:
     data = _as_dict(raw, "api")
     if not data:
         return ApiConfig()
-    _reject_unknown(data, {"enabled", "port", "token"}, "api")
+    _reject_unknown(data, {"enabled", "port", "token", "public_base_url"}, "api")
     enabled = bool(data.get("enabled", False))
     port = ApiConfig().port
     if data.get("port") is not None:
@@ -577,7 +647,16 @@ def _parse_api(raw: Any) -> ApiConfig:
             "api.token must be non-empty when api.enabled=true. Set "
             "CHAT_API_TOKEN in .env and use ${CHAT_API_TOKEN} in bot.yaml",
         ))
-    return ApiConfig(enabled=enabled, port=port, token=token)
+    base_url = (_opt_str(data, "public_base_url", "api", "") or "").strip().rstrip("/")
+    # 只收 http(s)://主机[:端口][/前缀]，不带查询串和锚点；主机名里可以有 - 和 _（内网机器名）
+    if base_url and not re.fullmatch(r"https?://[^\s/?#]+(?:/[^\s?#]*)?", base_url):
+        raise ConfigError(_m(
+            f"api.public_base_url 不合法：{base_url}。应该形如 https://host 或 http://host:9000，"
+            "不能带空格、? 或 #",
+            f"api.public_base_url is invalid: {base_url}. It should look like https://host or "
+            "http://host:9000, with no spaces, ? or #",
+        ))
+    return ApiConfig(enabled=enabled, port=port, token=token, public_base_url=base_url)
 
 
 # 名片技能的 id：字母或数字开头，只含字母、数字、-、_、.，最长 64 个字符。
@@ -668,6 +747,7 @@ def _parse_llm(raw: Any) -> LlmConfig:
             "model",
             "timeout_seconds",
             "max_tool_rounds",
+            "max_tool_result_chars",
             "max_tokens",
             "http_proxy",
         },
@@ -721,6 +801,9 @@ def _parse_llm(raw: Any) -> LlmConfig:
         model=_require_str(data, "model", "llm"),
         timeout_seconds=_opt_number(data, "timeout_seconds", "llm", 60.0),
         max_tool_rounds=_opt_int(data, "max_tool_rounds", "llm", 6),
+        max_tool_result_chars=_opt_int(
+            data, "max_tool_result_chars", "llm", LlmConfig.max_tool_result_chars
+        ),
         max_tokens=max_tokens,
         http_proxy=_opt_str(data, "http_proxy", "llm", None),
     )
@@ -920,6 +1003,82 @@ def _parse_mcp(raw: Any) -> McpConfig:
     return McpConfig(servers=servers)
 
 
+def _parse_local_tools(raw: Any) -> LocalToolsConfig:
+    """本地工具。整段可省略 = 不启用。"""
+    data = _as_dict(raw, "local_tools")
+    if not data:
+        return LocalToolsConfig()
+    _reject_unknown(
+        data,
+        {
+            "enabled", "workdir", "max_file_bytes", "session_isolation", "retention_days",
+            "max_upload_files", "max_upload_total_bytes", "max_workspace_bytes",
+        },
+        "local_tools",
+    )
+
+    isolation = data.get("session_isolation", True)
+    if isolation is None:
+        isolation = True
+    if not isinstance(isolation, bool):
+        raise ConfigError(_m(
+            f"local_tools.session_isolation 应该是 true 或 false，当前是 {type(isolation).__name__}",
+            f"local_tools.session_isolation should be true or false, but is {type(isolation).__name__}",
+        ))
+
+    enabled = _opt_str_list(data, "enabled", "local_tools")
+    for name in enabled:
+        if name not in VALID_LOCAL_TOOLS:
+            raise ConfigError(_m(
+                f"local_tools.enabled 里的 {name} 不是自带工具，可选：{', '.join(VALID_LOCAL_TOOLS)}",
+                f"{name} in local_tools.enabled is not a built-in tool; choose from: {', '.join(VALID_LOCAL_TOOLS)}",
+            ))
+    if len(set(enabled)) != len(enabled):
+        raise ConfigError(_m(
+            "local_tools.enabled 里有重复的工具名",
+            "local_tools.enabled contains duplicate tool names",
+        ))
+
+    defaults = LocalToolsConfig()
+    workdir = (_opt_str(data, "workdir", "local_tools", defaults.workdir) or defaults.workdir).strip()
+    # 和 safe_bot_file 同一套规则：必须是 Agent 目录内的相对路径
+    wp = Path(workdir)
+    if ":" in workdir or wp.is_absolute() or wp.drive or wp.root or ".." in wp.parts:
+        raise ConfigError(_m(
+            f"local_tools.workdir 不合法（必须是 Agent 目录内的相对路径）：{workdir}",
+            f"local_tools.workdir is invalid (must be a relative path inside the Agent directory): {workdir}",
+        ))
+    if wp.parts in ((), (".",)):
+        raise ConfigError(_m(
+            "local_tools.workdir 不能是 Agent 目录本身，请用子目录（如 files）",
+            "local_tools.workdir cannot be the Agent directory itself; use a subdirectory (e.g. files)",
+        ))
+
+    max_file = _opt_int(data, "max_file_bytes", "local_tools", defaults.max_file_bytes)
+    upload_total = _opt_int(
+        data, "max_upload_total_bytes", "local_tools", defaults.max_upload_total_bytes
+    )
+    workspace = _opt_int(data, "max_workspace_bytes", "local_tools", defaults.max_workspace_bytes)
+    # 单个文件的上限不能大过它所在的更大范围，否则这个上限永远用不满
+    for key, value in (("max_upload_total_bytes", upload_total), ("max_workspace_bytes", workspace)):
+        if value < max_file:
+            raise ConfigError(_m(
+                f"local_tools.{key}（{value}）不能小于 local_tools.max_file_bytes（{max_file}）",
+                f"local_tools.{key} ({value}) cannot be smaller than local_tools.max_file_bytes ({max_file})",
+            ))
+
+    return LocalToolsConfig(
+        enabled=enabled,
+        workdir=workdir,
+        max_file_bytes=max_file,
+        session_isolation=isolation,
+        retention_days=_opt_int(data, "retention_days", "local_tools", defaults.retention_days),
+        max_upload_files=_opt_int(data, "max_upload_files", "local_tools", defaults.max_upload_files),
+        max_upload_total_bytes=upload_total,
+        max_workspace_bytes=workspace,
+    )
+
+
 def _parse_identity(raw: Any) -> IdentityConfig:
     data = _as_dict(raw, "identity")
     if not data:
@@ -969,10 +1128,57 @@ def _parse_session(raw: Any) -> SessionConfig:
         return SessionConfig()
     _reject_unknown(
         data,
-        {"scope", "max_turns", "ttl_seconds", "persist", "retention_days"},
+        {
+            "mode", "scope", "max_turns", "ttl_seconds", "persist", "retention_days",
+            "context_tokens", "keep_tool_history", "summarize",
+        },
         "session",
     )
     defaults = SessionConfig()
+    mode = _one_of(
+        (_opt_str(data, "mode", "session", defaults.mode) or defaults.mode),
+        VALID_SESSION_MODES,
+        "session.mode",
+    )
+    preset = SESSION_PRESETS[mode]
+
+    def opt_bool(key: str) -> bool:
+        val = data.get(key)
+        if val is None:
+            return preset[key]
+        if not isinstance(val, bool):
+            raise ConfigError(_m(
+                f"session.{key} 应该是 true 或 false，当前是 {type(val).__name__}",
+                f"session.{key} should be true or false, but is {type(val).__name__}",
+            ))
+        return val
+
+    # context_tokens 允许 0（不按 token 管），所以不能用要求大于 0 的 _opt_int
+    context_tokens = data.get("context_tokens")
+    if context_tokens is None:
+        context_tokens = preset["context_tokens"]
+    elif isinstance(context_tokens, bool) or not isinstance(context_tokens, int):
+        raise ConfigError(_m(
+            f"session.context_tokens 应该是整数，当前是 {type(context_tokens).__name__}",
+            f"session.context_tokens should be an integer, but is {type(context_tokens).__name__}",
+        ))
+    elif context_tokens != 0 and not MIN_CONTEXT_TOKENS <= context_tokens <= MAX_CONTEXT_TOKENS:
+        raise ConfigError(_m(
+            f"session.context_tokens 应该是 0（不按 token 管）或 {MIN_CONTEXT_TOKENS} 到 "
+            f"{MAX_CONTEXT_TOKENS} 之间，当前是 {context_tokens}",
+            f"session.context_tokens should be 0 (no token budget) or between {MIN_CONTEXT_TOKENS} "
+            f"and {MAX_CONTEXT_TOKENS}, but is {context_tokens}",
+        ))
+
+    keep_tool_history = opt_bool("keep_tool_history")
+    summarize = opt_bool("summarize")
+    if summarize and not context_tokens:
+        raise ConfigError(_m(
+            "session.summarize 开着时，session.context_tokens 不能是 0："
+            "要有一个 token 预算，才知道什么时候该把早期对话压成摘要",
+            "session.context_tokens cannot be 0 when session.summarize is on: "
+            "a token budget is needed to know when to fold early turns into a summary",
+        ))
 
     persist = data.get("persist")
     if persist is None:
@@ -998,7 +1204,7 @@ def _parse_session(raw: Any) -> SessionConfig:
             f"session.retention_days cannot be negative, but is {retention} (0 means keep forever)",
         ))
 
-    ttl_seconds = _opt_int(data, "ttl_seconds", "session", defaults.ttl_seconds)
+    ttl_seconds = _opt_int(data, "ttl_seconds", "session", preset["ttl_seconds"])
     # 记录保留期比上下文空闲过期还短，恢复出来的上下文会被清理悄悄截断。提前报错。
     if persist and retention and retention * 86400 < ttl_seconds:
         raise ConfigError(_m(
@@ -1015,10 +1221,14 @@ def _parse_session(raw: Any) -> SessionConfig:
             VALID_SESSION_SCOPES,
             "session.scope",
         ),
-        max_turns=_opt_int(data, "max_turns", "session", defaults.max_turns),
+        max_turns=_opt_int(data, "max_turns", "session", preset["max_turns"]),
         ttl_seconds=ttl_seconds,
         persist=persist,
         retention_days=retention,
+        mode=mode,
+        context_tokens=context_tokens,
+        keep_tool_history=keep_tool_history,
+        summarize=summarize,
     )
 
 
@@ -1318,6 +1528,7 @@ def load_bot_config(bot_dir: str | Path, *, load_env: bool = True) -> BotConfig:
         prompt_text=prompt_text,
         prompt_source=prompt_source,
         mcp=_parse_mcp(raw.get("mcp")),
+        local_tools=_parse_local_tools(raw.get("local_tools")),
         identity=_parse_identity(raw.get("identity")),
         session=_parse_session(raw.get("session")),
         messages=_parse_messages(raw.get("messages")),
@@ -1575,6 +1786,7 @@ def config_summary(cfg: BotConfig) -> str:
     lines.append(f"  模型           : {cfg.llm.model}")
     lines.append(f"  超时(秒)       : {cfg.llm.timeout_seconds:g}")
     lines.append(f"  最大工具轮次   : {cfg.llm.max_tool_rounds}")
+    lines.append(f"  工具结果上限   : {cfg.llm.max_tool_result_chars} 字")
     lines.append("")
     lines.append("[提示词]")
     lines.append(f"  来源           : {cfg.prompt_source}")
@@ -1604,6 +1816,21 @@ def config_summary(cfg: BotConfig) -> str:
         if s.deny_tools:
             lines.append(f"      黑名单     : {'、'.join(s.deny_tools)}")
     lines.append("")
+    lines.append("[本地工具]")
+    if cfg.local_tools.enabled:
+        lines.append(f"  启用           : {'、'.join(cfg.local_tools.enabled)}")
+        lines.append(f"  工作目录       : {cfg.local_tools.workdir}")
+        lines.append(f"  单文件上限     : {cfg.local_tools.max_file_bytes} 字节")
+        lines.append(
+            f"  上传限额       : 一次最多 {cfg.local_tools.max_upload_files} 个、合计 "
+            f"{cfg.local_tools.max_upload_total_bytes} 字节；会话目录总量 {cfg.local_tools.max_workspace_bytes} 字节"
+        )
+        lines.append(f"  会话隔离       : {'是' if cfg.local_tools.session_isolation else '否（所有会话共用工作目录）'}")
+        lines.append(f"  产出物保留     : {cfg.local_tools.retention_days} 天（下载链接同样有效这么久）")
+        lines.append(f"  下载地址       : {cfg.api.public_base_url or '(未配置 api.public_base_url，企微回复不带下载链接)'}")
+    else:
+        lines.append("  启用           : (无)")
+    lines.append("")
     lines.append("[身份]")
     lines.append(f"  来源           : {cfg.identity.source}")
     lines.append(f"  校验正则       : {cfg.identity.pattern or '(不校验)'}")
@@ -1614,9 +1841,16 @@ def config_summary(cfg: BotConfig) -> str:
         lines.append("  强制注入       : (无)")
     lines.append("")
     lines.append("[会话]")
+    lines.append(f"  模式           : {cfg.session.mode}（{'群机器人' if cfg.session.mode == 'group' else '个人对话'}）")
     lines.append(f"  隔离粒度       : {cfg.session.scope}")
     lines.append(f"  保留轮数       : {cfg.session.max_turns}")
     lines.append(f"  空闲过期(秒)   : {cfg.session.ttl_seconds}")
+    lines.append(
+        f"  上下文预算     : {cfg.session.context_tokens or '不限（只按轮数）'}"
+        f"{' token' if cfg.session.context_tokens else ''}"
+    )
+    lines.append(f"  工具调用历史   : {'保留' if cfg.session.keep_tool_history else '不保留'}")
+    lines.append(f"  滚动摘要       : {'开（早期内容压成摘要）' if cfg.session.summarize else '关（早期内容直接丢掉）'}")
     if cfg.session.persist:
         keep = (
             "永久" if cfg.session.retention_days == 0
@@ -1686,6 +1920,7 @@ def _config_summary_en(cfg: BotConfig) -> str:
     lines.append(f"  model         : {cfg.llm.model}")
     lines.append(f"  timeout (s)   : {cfg.llm.timeout_seconds:g}")
     lines.append(f"  max tool rounds: {cfg.llm.max_tool_rounds}")
+    lines.append(f"  tool result cap: {cfg.llm.max_tool_result_chars} chars")
     lines.append("")
     lines.append("[Prompt]")
     lines.append(f"  source        : {cfg.prompt_source}")
@@ -1715,6 +1950,22 @@ def _config_summary_en(cfg: BotConfig) -> str:
         if s.deny_tools:
             lines.append(f"      denylist  : {', '.join(s.deny_tools)}")
     lines.append("")
+    lines.append("[Local tools]")
+    if cfg.local_tools.enabled:
+        lines.append(f"  enabled       : {', '.join(cfg.local_tools.enabled)}")
+        lines.append(f"  workdir       : {cfg.local_tools.workdir}")
+        lines.append(f"  max file bytes: {cfg.local_tools.max_file_bytes}")
+        lines.append(
+            f"  upload limits : up to {cfg.local_tools.max_upload_files} files, "
+            f"{cfg.local_tools.max_upload_total_bytes} bytes per batch; "
+            f"{cfg.local_tools.max_workspace_bytes} bytes per session directory"
+        )
+        lines.append(f"  session isolation: {'yes' if cfg.local_tools.session_isolation else 'no (all sessions share the workdir)'}")
+        lines.append(f"  artifact retention: {cfg.local_tools.retention_days} days (download links last as long)")
+        lines.append(f"  download base : {cfg.api.public_base_url or '(api.public_base_url not set; WeCom replies carry no download link)'}")
+    else:
+        lines.append("  enabled       : (none)")
+    lines.append("")
     lines.append("[Identity]")
     lines.append(f"  source        : {cfg.identity.source}")
     lines.append(f"  pattern       : {cfg.identity.pattern or '(not validated)'}")
@@ -1725,9 +1976,16 @@ def _config_summary_en(cfg: BotConfig) -> str:
         lines.append("  inject        : (none)")
     lines.append("")
     lines.append("[Session]")
+    lines.append(f"  mode          : {cfg.session.mode} ({'group bot' if cfg.session.mode == 'group' else 'personal chat'})")
     lines.append(f"  scope         : {cfg.session.scope}")
     lines.append(f"  max turns     : {cfg.session.max_turns}")
     lines.append(f"  idle ttl (s)  : {cfg.session.ttl_seconds}")
+    lines.append(
+        f"  context budget: {cfg.session.context_tokens or 'none (turn count only)'}"
+        f"{' tokens' if cfg.session.context_tokens else ''}"
+    )
+    lines.append(f"  tool history  : {'kept' if cfg.session.keep_tool_history else 'not kept'}")
+    lines.append(f"  summary       : {'fold early turns into a rolling summary' if cfg.session.summarize else 'off (drop early turns)'}")
     if cfg.session.persist:
         keep = (
             "forever" if cfg.session.retention_days == 0

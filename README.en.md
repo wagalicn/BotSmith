@@ -112,11 +112,18 @@ Built in, so you don't have to worry about it:
 - **Multi-turn context**: isolation by session is configurable, auto-truncation beyond the turn limit, idle expiration and recycling;
   saved to disk by default (SQLite), so **context that has not expired is restored after a restart** and history is kept
   for a configurable number of days; turn it off with `session.persist`
+- **Two session modes**: `session.mode: group` for group bots (default); `chat` for personal chat with long context like ChatGPT:
+  history is taken by a token budget, early turns are folded into a rolling summary when over budget, and tool calls and results are remembered
 - **Anti-spoofing identity**: `identity.inject` overrides any employee ID the model fabricates with a trusted identity,
   and syncs it back to the context, so the model won't answer users based on rejected records
 - **Tool whitelist**: when the server has dozens of tools, only hand the model the few this Agent actually needs
 - **Connection reuse**: MCP handshakes only once within a conversation turn
 - **Multiple MCP servers**: tools are routed automatically; one going down doesn't affect the others
+- **Local tools**: built-in `write_text_file` / `read_text_file` / `list_files`, enabled by name in config,
+  to generate Markdown / HTML reports; files can only be read/written inside the working directory, Word / Excel come later
+- **Tool result cap**: `llm.max_tool_result_chars`, so a tool returning a whole big table can't blow up the context
+- **On-demand artifacts and downloads**: one directory per session, only an artifact manifest goes into the context each turn and contents are read in chunks on demand;
+  `/chat` and WeCom replies carry signed download links (valid 7 days by default, cleaned up after that)
 - **Progress hints**: before a tool call, push the message copy mapped to the tool name (WeCom scenario)
 - **Failure fallbacks**: tool failures, fabricated tool names, or a dead LLM won't make the Agent freeze up
 - **Locatable errors**: anyio TaskGroup exception groups are unpacked and logged individually, no more a single
@@ -196,6 +203,7 @@ bot-demo/
 │   ├── engine.py             # function-calling loop, identity injection
 │   ├── llm/                  # the three LLM backends (openai / aiohttp / anthropic)
 │   ├── mcp_client.py         # MCP connections, tool filtering, connection reuse
+│   ├── local_tools.py        # built-in local tools (text file read/write, directory sandbox)
 │   ├── session.py            # multi-turn context (in-memory + SQLite-backed stores)
 │   ├── hooks.py              # extension point loading
 │   ├── runtime.py            # message pipeline + WeCom long connection + chat API coexistence

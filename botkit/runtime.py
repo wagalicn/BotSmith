@@ -16,15 +16,19 @@ import logging
 import re
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable
 
+from botkit import artifact_links
 from botkit.config import BotConfig, DiscoveredBot, discover_api_bots
+from botkit.context import build_context, make_summarizer, sanitize_tool_messages
+from botkit.llm.base import TokenUsage
 from botkit.engine import BotEngine, IdentityRejected, identity_matches
 from botkit.hooks import HookContext, Hooks, TurnStats, load_hooks
 from botkit.llm import create_backend
 from botkit.logging_setup import setup_logging
+from botkit.local_tools import build_local_tools
 from botkit.mcp_client import McpToolClient
 from botkit.session import SessionStore
 from botkit.usage import UsageStore
@@ -61,6 +65,9 @@ class Reply:
 
     text: str
     kind: str
+    # 本轮新写或改过的产出物（local_artifacts_since 的原始记录，还没生成下载链接）。
+    # 只有进了 LLM 且用了本地写文件工具时才有。
+    artifacts: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -283,16 +290,22 @@ class MessagePipeline:
         if on_progress:
             await on_progress(msgs.thinking)
 
-        history = self.sessions.get_history(session_key)
+        history, extra, pre_usage, turn_log = await self._prepare_context(session_key)
 
         # 用量统计：engine 收尾时把 (usage, tool_calls) 塞进 captured，
         # 本方法随后组装 TurnStats 触发 on_usage hook。
         request_id = f"req-{uuid.uuid4().hex[:12]}"
         started_at = time.monotonic()
+        # 墙上时钟：产出物索引里记的是 time.time()，用它圈出「本轮写的」文件
+        turn_started = time.time()
         captured: dict[str, Any] = {}
+        if pre_usage:
+            # 做滚动摘要额外花的 token 也算进本轮用量
+            captured["usage"] = pre_usage
+            captured["tool_calls"] = 0
 
         async def _grab_usage(usage, tool_calls) -> None:
-            captured["usage"] = usage
+            captured["usage"] = usage + pre_usage if pre_usage else usage
             captured["tool_calls"] = tool_calls
 
         try:
@@ -304,6 +317,7 @@ class MessagePipeline:
                 hook_context=ctx,
                 on_tool_call=on_tool_call,
                 on_usage=_grab_usage,
+                **extra,
             )
         except IdentityRejected:
             # 上面已经校验过，走到这里说明配置或代码有问题
@@ -342,14 +356,68 @@ class MessagePipeline:
         reply = await self.hooks.before_reply(reply, ctx)
 
         # 7. 存历史，供下一轮做上下文
-        self.sessions.append_turn(session_key, content, reply)
+        self._save_turn(session_key, content, reply, turn_log)
         logger.info(
             "已回复 userid=%s，会话 %s 现有 %d 轮历史",
             raw_userid,
             session_key,
             self.sessions.turn_count(session_key),
         )
-        return Reply(reply, KIND_LLM)
+        return Reply(
+            reply, KIND_LLM, artifacts=self._turn_artifacts(session_key, turn_started)
+        )
+
+    async def _prepare_context(
+        self, session_key: str
+    ) -> tuple[list[dict[str, Any]], dict[str, Any], "TokenUsage | None", list | None]:
+        """
+        这一轮要带给模型的历史，以及传给 engine 的额外参数。
+        返回 (history, 额外参数, 做摘要花的用量, 记录本轮工具调用的列表或 None)。
+
+        群机器人模式（不按 token 管、不记工具调用）就是原来的 get_history，
+        不给 engine 传任何新参数，行为和以前完全一样。
+        """
+        s = self.config.session
+        if not s.context_tokens and not s.keep_tool_history:
+            return self.sessions.get_history(session_key), {}, None, None
+
+        backend = getattr(self.engine, "backend", None)
+        result = await build_context(
+            self.sessions,
+            session_key,
+            context_tokens=s.context_tokens,
+            summarize=s.summarize,
+            summarizer=make_summarizer(backend) if s.summarize and backend else None,
+        )
+        extra: dict[str, Any] = {}
+        if result.summary:
+            extra["summary"] = result.summary
+        turn_log: list | None = None
+        if s.keep_tool_history:
+            turn_log = []
+            extra["turn_log"] = turn_log
+        return result.history, extra, (result.usage or None), turn_log
+
+    def _save_turn(
+        self, session_key: str, content: str, reply: str, turn_log: list | None
+    ) -> None:
+        """存这一轮。有工具调用记录时一并存（整理、截短、校验成对之后）"""
+        tool_messages = sanitize_tool_messages(turn_log) if turn_log else []
+        if tool_messages:
+            self.sessions.append_turn(session_key, content, reply, tool_messages)
+        else:
+            self.sessions.append_turn(session_key, content, reply)
+
+    def _turn_artifacts(self, session_key: str, since: float) -> list[dict[str, Any]]:
+        """本轮新写或改过的产出物。查询失败只记日志，不能影响回复。"""
+        fn = getattr(getattr(self.engine, "mcp", None), "local_artifacts_since", None)
+        if not callable(fn):
+            return []
+        try:
+            return fn(session_key, since)
+        except Exception:
+            logger.warning("查询本轮产出物失败，回复里不带产出物", exc_info=True)
+            return []
 
     async def handle_stream(
         self,
@@ -357,6 +425,7 @@ class MessagePipeline:
         on_progress: ProgressCallback | None = None,
         on_tool_call: ToolCallObserver | None = None,
         source: str = "",
+        on_artifacts: Callable[[list[dict[str, Any]]], Awaitable[None]] | None = None,
     ) -> AsyncIterator[tuple[str, str]]:
         """
         handle 的流式版本（SSE 用）。逐段 yield (kind, text_piece)。
@@ -385,14 +454,18 @@ class MessagePipeline:
         if on_progress:
             await on_progress(msgs.thinking)
 
-        history = self.sessions.get_history(session_key)
+        history, extra, pre_usage, turn_log = await self._prepare_context(session_key)
 
         request_id = f"req-{uuid.uuid4().hex[:12]}"
         started_at = time.monotonic()
+        turn_started = time.time()
         captured: dict[str, Any] = {}
+        if pre_usage:
+            captured["usage"] = pre_usage
+            captured["tool_calls"] = 0
 
         async def _grab_usage(usage, tool_calls) -> None:
-            captured["usage"] = usage
+            captured["usage"] = usage + pre_usage if pre_usage else usage
             captured["tool_calls"] = tool_calls
 
         parts: list[str] = []
@@ -405,6 +478,7 @@ class MessagePipeline:
                 hook_context=ctx,
                 on_tool_call=on_tool_call,
                 on_usage=_grab_usage,
+                **extra,
             ):
                 if piece:
                     parts.append(piece)
@@ -452,13 +526,18 @@ class MessagePipeline:
         if tail:
             yield KIND_LLM, tail
 
-        self.sessions.append_turn(session_key, content, full)
+        self._save_turn(session_key, content, full, turn_log)
         logger.info(
             "已流式回复 userid=%s，会话 %s 现有 %d 轮历史",
             raw_userid,
             session_key,
             self.sessions.turn_count(session_key),
         )
+
+        if on_artifacts is not None:
+            found = self._turn_artifacts(session_key, turn_started)
+            if found:
+                await on_artifacts(found)
 
 
 def _log_exception_group(eg: BaseException) -> None:
@@ -486,7 +565,7 @@ def _log_exception_group(eg: BaseException) -> None:
 def build_pipeline(config: BotConfig) -> tuple[MessagePipeline, BotEngine]:
     """按配置组装出 pipeline。engine 一并返回，方便调用方收尾时关闭它"""
     hooks = load_hooks(config.hooks_file, env_values=config.env_values)
-    mcp = McpToolClient(config.mcp.servers)
+    mcp = McpToolClient(config.mcp.servers, local_tools=build_local_tools(config))
     backend = create_backend(config.llm)
     engine = BotEngine(config, mcp, backend, hooks=hooks)
     sessions = SessionStore.from_config(config.session, bot_dir=config.bot_dir)
@@ -717,8 +796,20 @@ def run_bot(config: BotConfig) -> None:
 
         reply = await pipeline.handle(frame, on_progress=on_progress, source="wecom")
 
+        text = reply.text
+        # 本轮有产出物时，回复末尾带上下载链接。链接要 api 启用（下载路由才存在）
+        # 且配了 api.public_base_url（企微里用户点的是公网/内网可达的地址）才会有。
+        if reply.artifacts and config.api.enabled and config.api.public_base_url:
+            try:
+                items = artifact_links.with_links(
+                    config, reply.artifacts, config.api.public_base_url
+                )
+                text += artifact_links.links_text(items, config.local_tools.retention_days)
+            except Exception:
+                logger.exception("生成产出物下载链接失败，回复里不带链接")
+
         try:
-            await ws_client.reply_stream(frame, stream_id, reply.text, True)
+            await ws_client.reply_stream(frame, stream_id, text, True)
         except Exception:
             logger.exception("发送回复失败，本轮回复丢失")
 

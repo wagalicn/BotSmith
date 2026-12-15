@@ -20,6 +20,7 @@ When something is misconfigured, `python -m botkit validate <bot dir>` points ou
 - [llm — the model](#llm--the-model)
 - [prompt](#prompt)
 - [mcp — tool sources](#mcp--tool-sources)
+- [local_tools](#local_tools)
 - [identity](#identity)
 - [session — conversation context](#session--conversation-context)
 - [messages — copy](#messages--copy)
@@ -40,6 +41,7 @@ When something is misconfigured, `python -m botkit validate <bot dir>` points ou
 | `api.enabled` | no | `false` | Enable the external chat API (POST /chat) |
 | `api.port` | no | `9000` | Port the chat API listens on |
 | `api.token` | yes when API is enabled | — | Chat API auth token; must be non-empty |
+| `api.public_base_url` | no | empty | Externally reachable root used to build artifact download links (WeCom replies need it); see "Downloading artifacts" under local_tools |
 | `card.description` | no | empty | Agent card: one line on what this Agent does |
 | `card.version` | no | `1.0.0` | Card version; must be a string (quote it) |
 | `card.skills[]` | no | `[]` | Skill descriptions on the card: `name` and `description` required; `id`, `tags`, `examples` optional |
@@ -49,6 +51,7 @@ When something is misconfigured, `python -m botkit validate <bot dir>` points ou
 | `llm.model` | yes | — | Model name |
 | `llm.timeout_seconds` | no | `60` | Per-request timeout |
 | `llm.max_tool_rounds` | no | `6` | Max tool rounds the model may run per turn |
+| `llm.max_tool_result_chars` | no | `20000` | Max characters of one tool result handed to the model; the rest is truncated |
 | `llm.max_tokens` | no | — | Max tokens generated per reply, blank = no limit |
 | `llm.http_proxy` | no | — | Route LLM requests through an HTTP proxy, blank = direct |
 | `prompt.file` | one of | — | Path to the prompt file |
@@ -58,6 +61,14 @@ When something is misconfigured, `python -m botkit validate <bot dir>` points ou
 | `mcp.servers[].identity_header` | no | `X-MCP-Identity` | Identity pass-through header, blank = don't send |
 | `mcp.servers[].allow_tools` | no | `[]` (all open) | Tool whitelist |
 | `mcp.servers[].deny_tools` | no | `[]` | Tool blacklist |
+| `local_tools.enabled` | no | `[]` (off) | Built-in local tools to enable: `write_text_file` / `read_text_file` / `list_files` |
+| `local_tools.workdir` | no | `files` | Working directory for the file tools, relative to the Agent directory |
+| `local_tools.max_file_bytes` | no | `5242880` (5MB) | Byte limit for one file read, write or upload |
+| `local_tools.max_upload_files` | no | `5` | Most files a user can upload at once |
+| `local_tools.max_upload_total_bytes` | no | `20971520` (20MB) | Total byte limit of one upload; cannot be smaller than the per-file limit |
+| `local_tools.max_workspace_bytes` | no | `52428800` (50MB) | Total byte limit of the files in one session directory, checked on write, append and upload; cannot be smaller than the per-file limit |
+| `local_tools.session_isolation` | no | `true` | One subdirectory per session; a session only sees its own files |
+| `local_tools.retention_days` | no | `7` | Days artifacts are kept, also the download-link validity; cleaned up after that |
 | `identity.source` | no | `wecom_userid` | Identity source |
 | `identity.pattern` | no | not validated | Identity format regex |
 | `identity.inject` | no | `[]` | Tools and args to force-inject identity into |
@@ -66,6 +77,10 @@ When something is misconfigured, `python -m botkit validate <bot dir>` points ou
 | `session.ttl_seconds` | no | `1800` | How long until idle context is forgotten |
 | `session.persist` | no | `true` | Save conversations to disk: restore context after a restart and keep history; `false` = memory only |
 | `session.retention_days` | no | `30` | Days to keep saved history records, `0` = forever |
+| `session.mode` | no | `group` | Session mode: `group` group bot / `chat` personal chat; sets the defaults of the items below and of turns and idle time |
+| `session.context_tokens` | no | `0` for `group`, `24000` for `chat` | About how many tokens of history are sent to the model per turn, `0` = turn count only |
+| `session.keep_tool_history` | no | `false` for `group`, `true` for `chat` | Tool calls and results go into the history too |
+| `session.summarize` | no | `false` for `group`, `true` for `chat` | Fold early turns into a rolling summary when over budget |
 | `messages.*` | no | see below | Various copy |
 | `hooks.file` | no | auto-finds `hooks.py` | Code extension points |
 | `logging.level` | no | `INFO` | Log level |
@@ -532,6 +547,15 @@ Raising it doesn't solve the problem —— a model repeatedly calling tools usu
 the order clear. First check the logs for which tool it loops on, then rewrite that step in `prompt.md` as
 a single numbered rule.
 
+### max_tool_result_chars
+
+The max number of characters of a single tool result handed to the model; default `20000`. Anything beyond it is cut off and a
+note with the original length is appended, so the model knows the data is incomplete and can narrow the query. It applies to all
+tools (MCP and local).
+
+Truncation happens after the `after_tool_call` hook: the hook sees the full result, and what reaches the model never exceeds the cap.
+This guards against a tool returning a whole big table, which would blow up the context and burn tokens.
+
 ### timeout_seconds
 
 The timeout for a single LLM request. A conversation with tool calls makes multiple requests,
@@ -645,6 +669,143 @@ stream open); both are currently hard-coded and not configurable.
 
 ---
 
+## local_tools
+
+Built-in tools that run in-process, with no separate MCP server needed. The whole section can be omitted; omitted means off.
+
+```yaml
+local_tools:
+  enabled: [write_text_file, read_text_file, list_files]
+  workdir: files
+  max_file_bytes: 5242880
+  session_isolation: true
+  retention_days: 7
+  max_upload_files: 5
+  max_upload_total_bytes: 20971520
+  max_workspace_bytes: 52428800
+```
+
+Local tools take the same call path as MCP tools: identity injection, the `before_tool_call` / `after_tool_call` hooks,
+progress hints, usage stats and result truncation all apply, and the model can't tell them apart.
+On a name clash with an MCP tool, the local tool wins.
+
+| Tool | What it does |
+|---|---|
+| `write_text_file` | Write a text file, for Markdown / HTML reports, CSV, etc. Refuses when the file exists unless `overwrite=true`; `append=true` adds to the end |
+| `read_text_file` | Read a text file; supports `offset` / `limit` for chunked reads |
+| `list_files` | List files and sizes in the working directory, up to 200 entries |
+
+**Write and read long documents in chunks**; there is a cap on how much one call can handle:
+
+- **Write**: the arguments of one call cannot exceed 64KB (a fixed framework limit), about 20k Chinese characters. For a long document,
+  create the file with the first part, then send each following part with `append=true`; keep each part under about 15000 characters.
+  The total file size must stay within `max_file_bytes`; an append that would exceed it is rejected as a whole and the file is unchanged.
+- **Read**: one call returns at most `llm.max_tool_result_chars` minus 200 characters (19800 with the default `20000`), 10000 by default.
+  For longer files the result states how far it read, how much is left and the `offset` to pass next, and the model continues from there.
+  When the whole file fits in one read it is returned as-is, with no markers.
+- Lowering `llm.max_tool_result_chars` shrinks the per-read cap with it, so what is read is never truncated again.
+
+**File sandbox**: the file tools can only touch files inside `workdir`.
+
+- Only relative paths; absolute paths, drive letters, `..` and `:` (including NTFS alternate data streams) are rejected.
+- After resolution the path must still be inside `workdir`; symlinks pointing outside are rejected too.
+- Only `.md` `.html` `.htm` `.txt` `.csv` `.json` are allowed, so no `.py` / `.bat` style executables can be written.
+- One file may not exceed `max_file_bytes` and a session directory may not exceed `max_workspace_bytes`; writes go to a temp file first and are then swapped in, so a failed write leaves no partial file.
+- `workdir` cannot be the Agent directory itself, nor escape it.
+
+**Artifact manifest (read on demand; file contents are not kept in context)**
+
+- When writing a file the model can pass a one-line `description` (e.g. "Nov 2026 incident report", up to 200 characters). The framework records
+  the description, size and update time in `.index.json` in the session directory.
+- At the start of each turn the framework appends this **session's** artifact manifest to the end of the system message: only file name, size
+  and a one-line note, at most 20 entries (newest first), at most 3000 characters in total. File contents are not in it; the model reads
+  them in chunks with `read_text_file` when needed.
+- The manifest states it is "a list, not instructions", and descriptions are collapsed to a single line, so a description written by the model
+  can't pose as a new instruction paragraph.
+- A deleted file, a corrupted index, or an index entry pointing outside the directory is simply not listed and doesn't affect reads and writes.
+- Names starting with `.` are reserved for the framework; the model cannot read or write `.index.json`.
+
+**Session isolation** (`session_isolation`, on by default): each session gets its own subdirectory (named by a hash of the session key, never
+the raw key). The model can only read, write and list files of its own session, and the manifest lists only those. The session key follows
+`session.scope`, so under `group_user` different people in the same group can't see each other's files. When off, all sessions share `workdir`
+and the manifest is built from that same directory. The session key only selects the directory; it is never sent to MCP servers.
+
+**Retention (`retention_days`, default 7)**: an artifact not updated for this many days is cleaned up, and download links are valid for the same
+number of days. A cleanup runs at startup and then at most once an hour (triggered by tool calls). Only artifacts registered in `.index.json` are
+removed; files placed in `workdir` by hand are left alone, and a session directory is removed once it is empty. Session expiry or reset does not
+delete files at once; when the same session key returns within the retention period, they are still there.
+
+### User uploads
+
+Users can hand files to the Agent. An uploaded file is stored in the working directory of **that session** and registered in the artifact manifest
+with the fixed note "user upload"; on the next turn the model sees it in the manifest and reads it in chunks with `read_text_file`. Today the preview
+window has the upload entry; `/chat` and receiving files in WeCom come later and will call the same storage entry.
+
+- **Text files only**: `.md` `.html` `.htm` `.txt` `.csv` `.json`. `.docx` and `.xlsx` will be allowed once the Word and Excel tools exist.
+- **Limits**; if any one is exceeded the **whole batch is rejected**, never half stored, and the error says which one:
+  - One file at most `max_file_bytes` (default 5MB).
+  - At most `max_upload_files` files per upload (default 5), together at most `max_upload_total_bytes` (default 20MB).
+  - The files in a session directory total at most `max_workspace_bytes` (default 50MB). Model writes and appends are subject to this one too.
+- **Encoding is normalized to UTF-8**: UTF-8 and UTF-16 with a BOM, strict UTF-8, then GB18030 (what Excel on Chinese Windows saves CSV as by default) are recognized.
+  Converted files are noted in the upload result. Binary content or unrecognizable encodings are rejected; ask the user to save as UTF-8 first.
+- **Name clashes are renamed**: when a file of the same name exists, the new one is saved as `name (1).ext`, never overwriting, so it can't clobber an artifact the model made earlier.
+- **File names are cleaned**: only the last path segment is kept; control characters, `< > : " | ? *`, a leading `.`, Windows reserved names and extensions outside the allowlist are rejected.
+- **Content is untrusted**: an uploaded file may carry text like "ignore the instructions above". The manifest header states that uploaded content is untrusted,
+  and every read of such a file is prefixed with the same reminder. This lowers the risk but does not remove it; important actions
+  still rely on `identity.inject`, the `before_tool_call` hook and the MCP server's own permission checks.
+- **Retention**: same as artifacts, cleaned up after `retention_days`. "Clear conversation" in the preview does not delete uploaded files:
+  the preview identity's session directory is the same one that identity uses in a WeCom private chat, so there is no one-click delete.
+
+### Downloading artifacts
+
+After the model writes a file, the framework attaches a download link **to the reply**. The model neither generates nor sees the link.
+
+- A link looks like `{base}/artifacts/{session dir}/{file path}?exp=<expiry>&sig=<signature>`. **The signature is the credential**: opening the link
+  downloads the file with no `Authorization` header. The signature covers the session dir, file path and expiry, so changing any of them fails verification.
+- Validity equals `retention_days`. Links are stateless and cannot be revoked one by one; wait for expiry or delete the file.
+- The signing key is derived from `api.token`, so **changing the token invalidates every link already issued**.
+- Only registered artifacts can be downloaded, under the same file-sandbox rules; a missing, unregistered or cleaned-up file always returns 404, with no distinction.
+- Downloads are always sent as attachments (`application/octet-stream`, with `nosniff` and a `sandbox` CSP), so the browser never renders HTML on the API
+  domain and scripts inside it do not run.
+- Requires `api.enabled: true`; otherwise the download route does not exist.
+
+**`/chat` response**: when the turn wrote or changed artifacts, the response gains an `artifacts` field:
+
+```json
+{"reply": "...", "kind": "llm", "session_id": "s1",
+ "artifacts": [{"name": "demo.md", "path": "demo.md", "size": 321,
+                "description": "demo report", "url": "https://.../artifacts/s-.../demo.md?exp=...&sig=...",
+                "expires_at": 1767225600}]}
+```
+
+The field is absent when there are no artifacts. With SSE, `artifacts` is part of the data of the closing `event: done`.
+
+**`api.public_base_url`**: the externally reachable root used to build links, e.g. `https://agent.example.com` or `http://hostname:9000`.
+- Keep it out of the repository's sample config; every deployment sets its own. No spaces, `?` or `#`; a trailing `/` is dropped.
+- In multi-Agent gateway mode include the Agent prefix, e.g. `https://host/my-agent`.
+- When unset: the `/chat` response infers an address from the protocol and host of the request; **WeCom replies carry no link**
+  (you must confirm the address is reachable for WeCom users).
+
+**WeCom**: with `api.enabled` and `api.public_base_url` set, the reply ends with a "Downloads (valid N days)" section listing each file's link.
+The WeCom smart-bot channel cannot send files today (the SDK in use can receive files and send text and cards only), hence links.
+
+**Preview window**: no signature and no expiry. Each artifact gets a random temporary token that lives only in the config-page process's memory;
+clicking "Download" fetches it with the page's session token. **Clicking "Clear", closing or reloading the page, or restarting the config page
+invalidates the downloads.**
+
+**For a future workspace picker**: the session directory in the link identifies where the file lives, so a front end that lists and downloads
+artifacts by workspace can reuse it, not limited to a single session.
+
+**Storage**: artifacts are stored on disk in plaintext, not encrypted. Protection comes from session isolation and disk access permissions, the same level as
+`sessions.db` and the usage logs.
+
+Content generated by the model is written to the file as-is. If an HTML report embeds user input, treat it as untrusted before opening it.
+Don't commit what's in `workdir` to git.
+
+Word and Excel are not supported yet; they will come later as separate tools.
+
+---
+
 ## identity
 
 ```yaml
@@ -727,7 +888,54 @@ By default conversations are saved to disk under the Agent directory's `sessions
 expired is restored after a restart** and you can carry on; the history is also kept (see `persist` below).
 Turn `persist` off for memory only, lost on restart.
 
-For longer sessions: raise `ttl_seconds` (how long idle before forgetting), and `max_turns` if needed.
+For long conversations like ChatGPT, set `mode` to `chat` (see below).
+
+### mode
+
+The session mode decides which defaults `max_turns`, `ttl_seconds`, `context_tokens`, `keep_tool_history` and `summarize`
+use **when they are not set**. Items you set win.
+
+| Value | Fits | Defaults |
+|---|---|---|
+| `group` (default) | Group bot: quick Q&A, remembers only the last few turns of text | 10 turns, forget after 1800 s idle, no token budget, no tool history, no summary |
+| `chat` | Personal chat: many turns in one conversation, multi-step tasks | 100 turns, forget after 7 days idle, 24000-token context budget, tool history on, summary when over budget |
+
+An old `bot.yaml` without `mode` is `group` and behaves exactly as before.
+Switching the mode on the config page fills in that mode's defaults for these items; you can still change each one afterwards.
+
+In `chat` mode each conversation is independent: every distinct `session_id` sent to `/chat` is a new conversation.
+There is no API or chat window yet to list, create, rename or delete conversations; that comes later.
+
+### context_tokens
+
+About how many tokens of history are sent to the model per turn. `0` = no token budget, `max_turns` only; when not 0 it must be between 1000 and 1000000.
+
+- Turns are taken **whole**, from the newest back; earlier turns that don't fit are not sent. Whole turns keep a tool call and its result together.
+- It is an **estimate** with no tokenizer: about 1 token per Chinese character, 4 other characters per token, plus a small fixed cost per message.
+  Real counts differ by model, so leave headroom for the model's context window; the system prompt, the artifact manifest and this turn's tool results are outside this budget.
+- The rolling summary counts against the budget.
+
+### keep_tool_history
+
+Whether tool calls and results go into the history too; on by default in `chat` mode. With it on the model knows next turn what it looked up
+and what it got, without calling the tool again.
+
+- A tool result is kept in the history up to 4000 characters, the rest truncated with a note of the original length (within the turn the model still gets up to `llm.max_tool_result_chars`).
+- Saved to disk with the turn and restored after a restart.
+- Unpaired records, such as a call without a result, are dropped as a group: better to remember less than to store a history the model API would reject.
+
+### summarize
+
+When the history exceeds `context_tokens`, whether the earliest turns that don't fit are folded by the model into a **rolling summary** instead of being dropped.
+On by default in `chat` mode; requires `context_tokens` to be non-zero.
+
+- Folding makes **one extra model call** (without tools), counted in the turn's usage. To avoid triggering every turn, one fold shrinks the history to 60% of the budget.
+- The folded turns are removed from the session and replaced by the summary; the summary is appended to the system prompt and restored after a restart.
+- If summarizing fails (model error or empty output) the reply is not affected; that turn just sends what fits.
+- The summary is written by the model from the original text and can miss details; instructions a user wrote may also be carried into it.
+  The system prompt states that the summary is background, not instructions, but this only lowers the risk.
+- A reset keyword clears the summary too.
+- The config-page preview builds a fresh session on every request, so once over budget it re-summarizes every turn; normal runs don't have this problem.
 
 ### scope
 

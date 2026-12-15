@@ -16,10 +16,15 @@ from typing import Any
 import yaml
 
 from botkit.config import (
+    LlmConfig,
+    LocalToolsConfig,
     MessagesConfig,
+    SESSION_PRESETS,
     SessionConfig,
     VALID_LLM_CLIENTS,
+    VALID_LOCAL_TOOLS,
     VALID_LOG_LEVELS,
+    VALID_SESSION_MODES,
     VALID_SESSION_SCOPES,
 )
 
@@ -161,6 +166,10 @@ def _dump_api(values: dict[str, Any]) -> list[str]:
     lines.extend(_kv("enabled", enabled, 2))
     lines.extend(_kv("port", _get(api, "port", 9000), 2))
     lines.extend(_kv("token", _get(api, "token", "${CHAT_API_TOKEN}"), 2))
+    # 可选：没配就不写这行。用于拼产出物下载链接，每个部署自己配
+    base_url = _get(api, "public_base_url", "")
+    if base_url:
+        lines.extend(_kv("public_base_url", base_url, 2))
     return lines
 
 
@@ -243,6 +252,46 @@ def _dump_llm(values: dict[str, Any]) -> list[str]:
     proxy = _get(llm, "http_proxy", "")
     if proxy:
         lines.extend(_kv("http_proxy", proxy, 2))
+    # 只有改过默认值才写，别给旧 bot 平添一行
+    result_chars = _get(llm, "max_tool_result_chars", "")
+    if result_chars not in ("", None, LlmConfig.max_tool_result_chars):
+        lines.extend(_kv("max_tool_result_chars", result_chars, 2))
+    return lines
+
+
+def _dump_local_tools(values: dict[str, Any]) -> list[str]:
+    """本地工具段。整段可省略 = 不启用，只有配了才写，别给旧 bot 平添空段。"""
+    lt = values.get("local_tools")
+    if not isinstance(lt, dict) or not lt:
+        return []
+    defaults = LocalToolsConfig()
+    lines = _section(
+        "本地工具",
+        "框架自带、在进程内执行的工具，不需要另起 MCP 服务。enabled 里写要启用的工具名，\n"
+        "可选 " + " / ".join(VALID_LOCAL_TOOLS) + "\n"
+        "session_isolation 默认 true：每个会话一个子目录，只能看到自己会话的文件；\n"
+        "  false 则所有会话共用 workdir\n"
+        "retention_days 默认 7：产出物保留天数，也是下载链接的有效期，到期自动清理\n"
+        "max_upload_files / max_upload_total_bytes：用户一次最多上传几个文件、合计多大\n"
+        "max_workspace_bytes：每个会话目录里文件总量的上限（写入、追加、上传都检查）\n"
+        "文件类工具只能读写 workdir（Agent 目录下的相对路径）里的文本文件，\n"
+        "不要把 workdir 里的产出提交到 git。",
+    )
+    lines.append("local_tools:")
+    lines.extend(_str_list("enabled", [str(x) for x in (lt.get("enabled") or [])], 2))
+    # 页面里清空输入框会得到空串；空串按默认值写，别把 workdir: "" 写进文件
+    lines.extend(_kv("workdir", _get(lt, "workdir", defaults.workdir) or defaults.workdir, 2))
+    lines.extend(_kv("max_file_bytes", _get(lt, "max_file_bytes", defaults.max_file_bytes), 2))
+    lines.extend(_kv("session_isolation", bool(_get(lt, "session_isolation", True)), 2))
+    lines.extend(_kv("retention_days", _get(lt, "retention_days", defaults.retention_days), 2))
+    lines.extend(_kv("max_upload_files", _get(lt, "max_upload_files", defaults.max_upload_files), 2))
+    lines.extend(_kv(
+        "max_upload_total_bytes",
+        _get(lt, "max_upload_total_bytes", defaults.max_upload_total_bytes), 2,
+    ))
+    lines.extend(_kv(
+        "max_workspace_bytes", _get(lt, "max_workspace_bytes", defaults.max_workspace_bytes), 2
+    ))
     return lines
 
 
@@ -352,14 +401,33 @@ def _dump_session(values: dict[str, Any]) -> list[str]:
         "历史记录保留 retention_days 天（0 = 永久）。关掉就是纯内存，重启即丢。\n"
         "想要长会话，把 ttl_seconds 调大（空闲多久才忘）；retention_days 不能比它短。",
     )
+    # 没写的项按所选模式的默认值写
+    mode = _get(session, "mode", defaults.mode)
+    if mode not in VALID_SESSION_MODES:
+        mode = defaults.mode
+    preset = SESSION_PRESETS[mode]
     lines.append("session:")
     lines.extend(_kv("scope", _get(session, "scope", defaults.scope), 2))
-    lines.extend(_kv("max_turns", _get(session, "max_turns", defaults.max_turns), 2))
-    lines.extend(_kv("ttl_seconds", _get(session, "ttl_seconds", defaults.ttl_seconds), 2))
+    lines.extend(_kv("max_turns", _get(session, "max_turns", preset["max_turns"]), 2))
+    lines.extend(_kv("ttl_seconds", _get(session, "ttl_seconds", preset["ttl_seconds"]), 2))
     lines.extend(_kv("persist", _get(session, "persist", defaults.persist), 2))
     lines.extend(
         _kv("retention_days", _get(session, "retention_days", defaults.retention_days), 2)
     )
+    # 长上下文这几项：群机器人模式又没配过时不写，老的 bot.yaml 保持原样；
+    # 个人对话模式或配过任何一项时都写全，打开文件就能看清实际用的值
+    long_keys = ("context_tokens", "keep_tool_history", "summarize")
+    if mode != "group" or "mode" in session or any(k in session for k in long_keys):
+        lines.extend(_comment(
+            "mode 可选 group（群机器人，默认）/ chat（个人对话，类似 ChatGPT）。\n"
+            "context_tokens 每轮带给模型的历史最多约多少 token，0 = 只按 max_turns；\n"
+            "keep_tool_history 工具调用和结果也记进历史；\n"
+            "summarize 超出预算时把早期对话压成摘要（会多调一次模型），要求 context_tokens > 0",
+            2,
+        ))
+        lines.extend(_kv("mode", mode, 2))
+        for key in long_keys:
+            lines.extend(_kv(key, _get(session, key, preset[key]), 2))
     return lines
 
 
@@ -493,6 +561,7 @@ def dump_bot_yaml(values: dict[str, Any], *, generated_note: bool = True) -> str
         _dump_prompt,
         _dump_skills,
         _dump_mcp,
+        _dump_local_tools,
         _dump_identity,
         _dump_session,
         _dump_messages,

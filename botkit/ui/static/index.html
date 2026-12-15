@@ -7,6 +7,7 @@
 <title data-i18n="app.title_suffix">botkit Agent 配置页面</title>
 <link rel="stylesheet" href="/static/style.css">
 <script src="/static/i18n.js"></script>
+<script src="/static/markdown.js"></script>
 </head>
 <body>
 
@@ -98,6 +99,10 @@
         </div>
         <div id="mcp-result" class="probe-result" aria-live="polite"></div>
         <div id="tool-picker"></div>
+
+        <h3 style="margin-top:28px" data-i18n="tools.local_h3">本地工具</h3>
+        <p class="desc" data-i18n="tools.local_desc"></p>
+        <div id="local-tools-fields" class="fields"></div>
       </section>
 
       <!-- 身份 -->
@@ -197,10 +202,13 @@
             placeholder="输入一句话，比如：我想请三天年假"></textarea>
           <div class="preview-input-buttons">
             <button type="button" id="btn-preview-send" class="btn btn-primary" data-i18n="preview.send">发送</button>
+            <button type="button" id="btn-preview-upload" class="btn btn-small" data-i18n="preview.upload">上传文件</button>
+            <input type="file" id="preview-file" multiple hidden accept=".md,.html,.htm,.txt,.csv,.json">
             <button type="button" id="btn-preview-clear" class="btn btn-ghost btn-small" data-i18n="preview.clear">清空对话</button>
           </div>
         </div>
         <p class="hint" data-i18n="preview.input_hint">按 Enter 发送，Shift+Enter 换行。预览的对话不会保存。</p>
+        <p class="hint" data-i18n="preview.upload_hint"></p>
       </section>
 
       <!-- 用量 -->

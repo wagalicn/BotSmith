@@ -20,6 +20,7 @@ clear / turn_count / active_sessions）。内置两个实现：
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sqlite3
@@ -37,7 +38,10 @@ logger = logging.getLogger("botkit.session")
 SESSIONS_DIRNAME = "sessions"
 SESSIONS_DB_NAME = "sessions.db"
 # 表结构版本。以后改表就加迁移；打开比自己新的库时拒绝，退回内存而不是乱写
-SCHEMA_VERSION = 1
+#   1 初版：turn / reset
+#   2 加 tool_messages（这一轮的工具调用，JSON）和 covers_until（摘要行覆盖到哪一行），
+#     新增 kind='summary'。从 1 升级时原有数据原样保留
+SCHEMA_VERSION = 2
 # 保留期清理最多每小时跑一次
 PURGE_INTERVAL_SECONDS = 3600
 SECONDS_PER_DAY = 86400
@@ -78,6 +82,31 @@ def build_session_key(frame: dict[str, Any], scope: str) -> str:
     if is_group:
         return f"group:{chatid}:{userid}"
     return f"single:{userid}"
+
+
+def _copy_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """深拷贝一组消息（JSON 往返），调用方改返回值不会污染内部状态"""
+    return json.loads(json.dumps(messages, ensure_ascii=False)) if messages else []
+
+
+def _load_tool_messages(raw: str) -> list[dict[str, Any]]:
+    """
+    落盘的工具调用消息（JSON）。读不出来或形状不对就当没有：只丢这一轮的工具细节，
+    这一轮的问答文字仍然恢复。只认 assistant / tool 两种角色，防止被手改的库塞进别的角色。
+    """
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        logger.warning("会话库里有一轮的工具调用记录读不出来，已忽略这部分")
+        return []
+    if not isinstance(data, list) or not all(
+        isinstance(m, dict) and m.get("role") in ("assistant", "tool") for m in data
+    ):
+        logger.warning("会话库里有一轮的工具调用记录格式不对，已忽略这部分")
+        return []
+    return data
 
 
 class SessionStore(ABC):
@@ -137,14 +166,46 @@ class SessionStore(ABC):
         ...
 
     @abstractmethod
-    def get_history(self, key: str) -> list[dict[str, str]]:
+    def get_history(self, key: str) -> list[dict[str, Any]]:
         """取会话历史，返回可直接拼进 LLM messages 的列表（副本）"""
         ...
 
     @abstractmethod
-    def append_turn(self, key: str, user_message: str, assistant_reply: str) -> None:
-        """追加一轮对话（1 条 user + 1 条 assistant）"""
+    def append_turn(
+        self,
+        key: str,
+        user_message: str,
+        assistant_reply: str,
+        tool_messages: list[dict[str, Any]] | None = None,
+    ) -> None:
+        """
+        追加一轮对话：1 条 user、这一轮的工具调用消息（可选）、1 条最终 assistant 回复。
+        tool_messages 是 assistant(tool_calls) 与 tool 结果交替的 OpenAI 格式消息。
+        """
         ...
+
+    def get_turns(self, key: str) -> list[list[dict[str, Any]]]:
+        """
+        按轮取历史：每一轮是一组消息（以 user 开头）。长上下文按整轮取舍，
+        保证工具调用和它的结果不会被拆开。默认按 get_history 里的 user 消息切分。
+        """
+        turns: list[list[dict[str, Any]]] = []
+        for msg in self.get_history(key):
+            if msg.get("role") == "user" or not turns:
+                turns.append([])
+            turns[-1].append(msg)
+        return turns
+
+    def get_summary(self, key: str) -> str:
+        """早期对话的滚动摘要，没有时为空串。不支持摘要的实现返回空串即可。"""
+        return ""
+
+    def fold_turns(self, key: str, count: int, summary: str) -> bool:
+        """
+        把最早的 count 轮从上下文里拿掉，换成 summary（覆盖原来的摘要）。
+        返回是否成功；不支持摘要的实现返回 False，调用方会退回「只是不发给模型」。
+        """
+        return False
 
     @abstractmethod
     def clear(self, key: str) -> None:
@@ -183,7 +244,8 @@ class InMemorySessionStore(SessionStore):
         self.ttl_seconds = ttl_seconds
         self.scope = scope
         self._clock = clock or time.time
-        # key -> {"messages": [...], "last_active": ts}
+        # key -> {"turns": [{"id": 落盘行号或 None, "messages": [...]}],
+        #         "summary": 滚动摘要, "last_active": ts}
         self._store: dict[str, dict[str, Any]] = {}
 
     # -- key ---------------------------------------------------------------
@@ -207,43 +269,68 @@ class InMemorySessionStore(SessionStore):
         for k in expired:
             del self._store[k]
 
-    def get_history(self, key: str) -> list[dict[str, str]]:
+    def _live(self, key: str) -> dict[str, Any] | None:
+        self._cleanup()
+        return self._store.get(key)
+
+    def get_history(self, key: str) -> list[dict[str, Any]]:
         """
         取会话历史，返回可直接拼进 LLM messages 的列表。
         过期的会话返回空列表。返回的是副本，调用方改不到内部状态。
         """
-        self._cleanup()
-        entry = self._store.get(key)
+        return [m for turn in self.get_turns(key) for m in turn]
+
+    def get_turns(self, key: str) -> list[list[dict[str, Any]]]:
+        entry = self._live(key)
         if not entry:
             return []
-        return [dict(m) for m in entry["messages"]]
+        return [_copy_messages(t["messages"]) for t in entry["turns"]]
 
-    def append_turn(self, key: str, user_message: str, assistant_reply: str) -> None:
-        """追加一轮对话，并按 max_turns 截断最早的部分"""
+    def get_summary(self, key: str) -> str:
+        entry = self._live(key)
+        return entry.get("summary", "") if entry else ""
+
+    def append_turn(
+        self,
+        key: str,
+        user_message: str,
+        assistant_reply: str,
+        tool_messages: list[dict[str, Any]] | None = None,
+    ) -> None:
+        """追加一轮对话，并按 max_turns 截断最早的几轮（整轮丢，工具调用不会被拆开）"""
         entry = self._store.get(key)
         if entry is None:
-            entry = {"messages": [], "last_active": self._now()}
+            entry = {"turns": [], "summary": "", "last_active": self._now()}
             self._store[key] = entry
 
-        entry["messages"].append({"role": "user", "content": user_message})
-        entry["messages"].append({"role": "assistant", "content": assistant_reply})
+        messages: list[dict[str, Any]] = [{"role": "user", "content": user_message}]
+        messages.extend(_copy_messages(tool_messages or []))
+        messages.append({"role": "assistant", "content": assistant_reply})
+        entry["turns"].append({"id": None, "messages": messages})
 
-        limit = self.max_turns * 2
-        if len(entry["messages"]) > limit:
-            entry["messages"] = entry["messages"][-limit:]
+        if len(entry["turns"]) > self.max_turns:
+            entry["turns"] = entry["turns"][-self.max_turns:]
 
         entry["last_active"] = self._now()
 
+    def fold_turns(self, key: str, count: int, summary: str) -> bool:
+        entry = self._live(key)
+        if not entry or count <= 0 or count > len(entry["turns"]):
+            return False
+        entry["turns"] = entry["turns"][count:]
+        entry["summary"] = summary
+        return True
+
     def clear(self, key: str) -> None:
-        """清空某个会话（用户说"重新开始"时用）"""
+        """清空某个会话（用户说"重新开始"时用）。摘要一起清掉"""
         self._store.pop(key, None)
 
     def turn_count(self, key: str) -> int:
-        """该会话当前保留了几轮"""
+        """该会话当前保留了几轮（不含已经压进摘要的）"""
         entry = self._store.get(key)
         if not entry:
             return 0
-        return len(entry["messages"]) // 2
+        return len(entry["turns"])
 
     def active_sessions(self) -> int:
         """当前活跃会话数（先清过期）。用于日志和排查内存占用"""
@@ -336,8 +423,20 @@ class PersistentSessionStore(InMemorySessionStore):
                 " kind TEXT NOT NULL,"
                 " conv_start INTEGER NOT NULL DEFAULT 0,"
                 " user_message TEXT NOT NULL DEFAULT '',"
-                " assistant_reply TEXT NOT NULL DEFAULT '')"
+                " assistant_reply TEXT NOT NULL DEFAULT '',"
+                " tool_messages TEXT NOT NULL DEFAULT '',"
+                " covers_until INTEGER NOT NULL DEFAULT 0)"
             )
+            # 从版本 1 升级：按实际列判断而不是只看版本号，补上缺的列，原有数据不动
+            columns = {r[1] for r in conn.execute("PRAGMA table_info(rows)")}
+            if "tool_messages" not in columns:
+                conn.execute(
+                    "ALTER TABLE rows ADD COLUMN tool_messages TEXT NOT NULL DEFAULT ''"
+                )
+            if "covers_until" not in columns:
+                conn.execute(
+                    "ALTER TABLE rows ADD COLUMN covers_until INTEGER NOT NULL DEFAULT 0"
+                )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_rows_key ON rows(session_key, id)"
             )
@@ -362,19 +461,37 @@ class PersistentSessionStore(InMemorySessionStore):
                 " WHERE session_key = ? AND (kind = 'reset' OR conv_start = 1)",
                 (key,),
             ).fetchone()[0]
-            turns = conn.execute(
-                "SELECT ts, user_message, assistant_reply FROM rows"
-                " WHERE session_key = ? AND kind = 'turn' AND id >= ?"
+            # 这段对话里最新的摘要（在开头之后写的才算同一段对话）
+            summary_row = conn.execute(
+                "SELECT ts, assistant_reply, covers_until FROM rows"
+                " WHERE session_key = ? AND kind = 'summary' AND id > ?"
+                " ORDER BY id DESC LIMIT 1",
+                (key, start),
+            ).fetchone()
+            covers = summary_row[2] if summary_row else 0
+            rows = conn.execute(
+                "SELECT id, ts, user_message, assistant_reply, tool_messages FROM rows"
+                " WHERE session_key = ? AND kind = 'turn' AND id >= ? AND id > ?"
                 " ORDER BY id DESC LIMIT ?",
-                (key, start, self.max_turns),
+                (key, start, covers, self.max_turns),
             ).fetchall()
-            if not turns or turns[0][0] < cutoff:
+            last_ts = max(
+                [r[1] for r in rows[:1]] + ([summary_row[0]] if summary_row else []),
+                default=0.0,
+            )
+            if (not rows and not summary_row) or last_ts < cutoff:
                 continue
-            messages: list[dict[str, str]] = []
-            for _, user_message, assistant_reply in reversed(turns):
-                messages.append({"role": "user", "content": user_message})
+            turns = []
+            for row_id, _, user_message, assistant_reply, tool_json in reversed(rows):
+                messages: list[dict[str, Any]] = [{"role": "user", "content": user_message}]
+                messages.extend(_load_tool_messages(tool_json))
                 messages.append({"role": "assistant", "content": assistant_reply})
-            self._store[key] = {"messages": messages, "last_active": turns[0][0]}
+                turns.append({"id": row_id, "messages": messages})
+            self._store[key] = {
+                "turns": turns,
+                "summary": summary_row[1] if summary_row else "",
+                "last_active": last_ts,
+            }
             restored += 1
         return restored
 
@@ -396,7 +513,13 @@ class PersistentSessionStore(InMemorySessionStore):
                 logger.debug("写会话落盘文件失败", exc_info=True)
             return None
 
-    def append_turn(self, key: str, user_message: str, assistant_reply: str) -> None:
+    def append_turn(
+        self,
+        key: str,
+        user_message: str,
+        assistant_reply: str,
+        tool_messages: list[dict[str, Any]] | None = None,
+    ) -> None:
         now = self._now()
         entry = self._store.get(key)
         # 没有活着的会话，或已经过了空闲期：这一轮是一段新对话的开头。
@@ -405,17 +528,45 @@ class PersistentSessionStore(InMemorySessionStore):
         if new_conversation and entry is not None:
             del self._store[key]
 
-        super().append_turn(key, user_message, assistant_reply)
+        super().append_turn(key, user_message, assistant_reply, tool_messages)
 
-        self._db(
+        tool_json = json.dumps(tool_messages, ensure_ascii=False) if tool_messages else ""
+        row_id = self._db(
             lambda c: c.execute(
                 "INSERT INTO rows"
-                " (session_key, ts, kind, conv_start, user_message, assistant_reply)"
-                " VALUES (?, ?, 'turn', ?, ?, ?)",
-                (key, now, 1 if new_conversation else 0, user_message, assistant_reply),
-            )
+                " (session_key, ts, kind, conv_start, user_message, assistant_reply,"
+                "  tool_messages)"
+                " VALUES (?, ?, 'turn', ?, ?, ?, ?)",
+                (
+                    key, now, 1 if new_conversation else 0,
+                    user_message, assistant_reply, tool_json,
+                ),
+            ).lastrowid
         )
+        # 记下行号：以后压成摘要时，摘要行要写明「覆盖到哪一行为止」
+        if row_id is not None:
+            self._store[key]["turns"][-1]["id"] = row_id
         self._maybe_purge(now)
+
+    def fold_turns(self, key: str, count: int, summary: str) -> bool:
+        entry = self._store.get(key)
+        folded_ids = (
+            [t["id"] for t in entry["turns"][:count] if t["id"] is not None] if entry else []
+        )
+        if not super().fold_turns(key, count, summary):
+            return False
+        # 被压掉的轮如果当初就没写进库（写库失败），就没有行号可记；
+        # 这时只改内存，不写摘要行，免得重启后摘要和原文重复出现
+        if folded_ids:
+            covers = max(folded_ids)
+            self._db(
+                lambda c: c.execute(
+                    "INSERT INTO rows (session_key, ts, kind, assistant_reply, covers_until)"
+                    " VALUES (?, ?, 'summary', ?, ?)",
+                    (key, self._now(), summary, covers),
+                )
+            )
+        return True
 
     def clear(self, key: str) -> None:
         had_context = key in self._store
