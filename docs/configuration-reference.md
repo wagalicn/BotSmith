@@ -52,6 +52,7 @@ When something is misconfigured, `python -m botkit validate <bot dir>` points ou
 | `llm.timeout_seconds` | no | `60` | Per-request timeout |
 | `llm.max_tool_rounds` | no | `6` | Max tool rounds the model may run per turn |
 | `llm.max_tool_result_chars` | no | `20000` | Max characters of one tool result handed to the model; the rest is truncated |
+| `llm.vision` | no | `false` | The model reads images: images sent in WeCom go to the model with the text |
 | `llm.max_tokens` | no | — | Max tokens generated per reply, blank = no limit |
 | `llm.http_proxy` | no | — | Route LLM requests through an HTTP proxy, blank = direct |
 | `prompt.file` | one of | — | Path to the prompt file |
@@ -547,6 +548,23 @@ Raising it doesn't solve the problem —— a model repeatedly calling tools usu
 the order clear. First check the logs for which tool it loops on, then rewrite that step in `prompt.md` as
 a single numbered rule.
 
+### vision
+
+Whether the model can read images, default `false`. Turn it on only if the model accepts image input, otherwise requests with images fail.
+
+When on, for **image** and **mixed text-and-image** messages users send in WeCom, the images go to the model with the text:
+
+- They are downloaded from WeCom and decrypted on arrival (the download address is valid for only a few minutes). The format is judged from the file header;
+  only PNG, JPEG, GIF and WebP are accepted, and the extension the sender gives is not trusted. Each image is at most `local_tools.max_file_bytes`; at most 4 per message.
+- An image without text is passed to the model with the text "the user sent an image without text".
+- With local tools enabled, a copy is kept under the session directory's `images/`, listed in the artifact manifest and cleaned up at expiry.
+  `read_text_file` can't read images; the model sees an image only through this turn's message.
+- **Images are not kept in the history**: the history keeps only a note "N images attached, saved as …". The next turn the model cannot see the image itself;
+  to ask about its details again the user has to resend it. This avoids re-sending several MB of images every turn.
+- When off: an image alone gets the reply "can't read images yet"; a mixed message gets its text answered, and the model is told an image was attached but can't be seen.
+
+**Files** users send in WeCom don't need this; see "User uploads" under local_tools.
+
 ### max_tool_result_chars
 
 The max number of characters of a single tool result handed to the model; default `20000`. Anything beyond it is cut off and a
@@ -702,7 +720,11 @@ On a name clash with an MCP tool, the local tool wins.
   The total file size must stay within `max_file_bytes`; an append that would exceed it is rejected as a whole and the file is unchanged.
 - **Read**: one call returns at most `llm.max_tool_result_chars` minus 200 characters (19800 with the default `20000`), 10000 by default.
   For longer files the result states how far it read, how much is left and the `offset` to pass next, and the model continues from there.
-  When the whole file fits in one read it is returned as-is, with no markers.
+  Every result ends with a note on whether the file has been fully read; a whole-file read also says "read the whole file, N characters",
+  otherwise the model can't tell whether it got everything or one part, and keeps reading past its own `limit`.
+  An `offset` past the end is not a failed call; it returns "already fully read".
+- `offset` and `limit` are **in characters, not bytes** (a Chinese character takes about 3 bytes). The artifact manifest and `list_files` show both byte and character counts
+  so the model can plan its chunks.
 - Lowering `llm.max_tool_result_chars` shrinks the per-read cap with it, so what is read is never truncated again.
 
 **File sandbox**: the file tools can only touch files inside `workdir`.
@@ -738,8 +760,15 @@ delete files at once; when the same session key returns within the retention per
 ### User uploads
 
 Users can hand files to the Agent. An uploaded file is stored in the working directory of **that session** and registered in the artifact manifest
-with the fixed note "user upload"; on the next turn the model sees it in the manifest and reads it in chunks with `read_text_file`. Today the preview
-window has the upload entry; `/chat` and receiving files in WeCom come later and will call the same storage entry.
+with the fixed note "user upload"; on the next turn the model sees it in the manifest and reads it in chunks with `read_text_file`. Two entries exist today,
+both calling the same storage entry:
+
+- **Preview window**: the "Upload files" button.
+- **WeCom**: files a user sends in a chat. WeCom keeps the file encrypted in its cloud storage and the message only carries a download address valid for a few minutes,
+  so the framework downloads and decrypts it on arrival (streamed, aborted once over the per-file limit), stores it, and replies "received xxx", without calling the model.
+  The user can then just ask about it. Messages in one session are handled in arrival order, so a question sent right after the file waits until the file is stored.
+
+`/chat` uploads come later.
 
 - **Text files only**: `.md` `.html` `.htm` `.txt` `.csv` `.json`. `.docx` and `.xlsx` will be allowed once the Word and Excel tools exist.
 - **Limits**; if any one is exceeded the **whole batch is rejected**, never half stored, and the error says which one:

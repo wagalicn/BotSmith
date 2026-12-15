@@ -153,6 +153,7 @@ class BotEngine:
         on_usage: "UsageReporter | None" = None,
         summary: str = "",
         turn_log: list[dict[str, Any]] | None = None,
+        images: list[dict[str, str]] | None = None,
     ) -> str:
         """
         处理一次用户消息，返回最终回复文本。
@@ -185,7 +186,7 @@ class BotEngine:
         ]
         if history:
             messages.extend(history)
-        messages.append({"role": "user", "content": user_message})
+        messages.append({"role": "user", "content": _user_content(user_message, images)})
         # 从这里往后追加的都是本轮的工具调用消息
         turn_start = len(messages)
 
@@ -242,6 +243,7 @@ class BotEngine:
         on_usage: "UsageReporter | None" = None,
         summary: str = "",
         turn_log: list[dict[str, Any]] | None = None,
+        images: list[dict[str, str]] | None = None,
     ) -> AsyncIterator[str]:
         """
         chat 的流式版本：逐段 yield 最终回复的文本增量（打字机效果）。
@@ -268,7 +270,7 @@ class BotEngine:
         ]
         if history:
             messages.extend(history)
-        messages.append({"role": "user", "content": user_message})
+        messages.append({"role": "user", "content": _user_content(user_message, images)})
         turn_start = len(messages)
 
         max_rounds = self.config.llm.max_tool_rounds
@@ -433,6 +435,24 @@ class BotEngine:
 
     async def aclose(self) -> None:
         await self.backend.aclose()
+
+
+def _user_content(text: str, images: list[dict[str, str]] | None) -> Any:
+    """
+    用户消息的 content。没有图片时就是字符串，和以前一样。
+    有图片时是 OpenAI 的多模态数组：一段文字加若干张 data URL 图片。
+    images 每项是 {"mime": "image/png", "b64": "..."}，由上层校验过确实是图片。
+    Anthropic 后端会把这个数组转成它的 image 块。
+    """
+    if not images:
+        return text
+    parts: list[dict[str, Any]] = [{"type": "text", "text": text}]
+    for img in images:
+        parts.append({
+            "type": "image_url",
+            "image_url": {"url": f"data:{img['mime']};base64,{img['b64']}"},
+        })
+    return parts
 
 
 def _truncate_tool_result(tool_name: str, result: str, limit: int) -> str:

@@ -135,8 +135,23 @@ class MessagePipeline:
 
     # -- 前置流程（流式/非流式共用）----------------------------------------
 
+    async def authorize(self, frame: dict[str, Any]) -> tuple[str, str] | str:
+        """
+        只做身份解析和校验（收文件、图片时用，先过这一关才去下载）。
+        通过返回 (身份, 会话 key)；不通过返回要回复给用户的话。
+        """
+        identity = await self.resolve_identity(frame)
+        if identity is None or not identity_matches(identity, self.config.identity.pattern):
+            logger.warning(
+                "身份校验未通过，不接收文件。企微 userid=%r 解析后身份=%r",
+                self.wecom_userid(frame),
+                identity,
+            )
+            return self.config.messages.identity_invalid
+        return identity, self.sessions.key_for(frame)
+
     async def _prepare(
-        self, frame: dict[str, Any]
+        self, frame: dict[str, Any], *, has_images: bool = False
     ) -> tuple[Reply | None, _Prepared | None]:
         """
         进 LLM 之前的通用处理：身份解析校验、空消息、重置指令、配置拦截、
@@ -185,9 +200,13 @@ class MessagePipeline:
             frame=frame,
         )
 
-        # 2. 空消息
+        # 2. 空消息（只发了图片、没写字的不算空）
         if not content:
-            return Reply(msgs.empty_input, KIND_EMPTY), None
+            if not has_images:
+                return Reply(msgs.empty_input, KIND_EMPTY), None
+            from botkit.wecom_media import IMAGE_ONLY_TEXT
+
+            content = IMAGE_ONLY_TEXT
 
         # 3. 重置指令
         if content in msgs.reset_keywords:
@@ -266,9 +285,15 @@ class MessagePipeline:
         on_progress: ProgressCallback | None = None,
         on_tool_call: ToolCallObserver | None = None,
         source: str = "",
+        images: list[dict[str, str]] | None = None,
+        image_paths: list[str] | None = None,
     ) -> Reply:
         """
         处理一条文本消息，返回该发给用户的内容。
+
+        images 是这条消息附带的图片（{"mime", "b64"}，已校验），只交给模型看这一轮；
+        存进历史的是一句「附图」说明（image_paths 是存档位置），不存图片本身，
+        否则每轮都要重发几 MB 的图片。
 
         这个方法不抛异常：任何问题都转成 messages.error 的回复，
         Agent宁可说"出错了"也不能装死。
@@ -276,7 +301,7 @@ class MessagePipeline:
         msgs = self.config.messages
 
         # 1-5. 身份校验 / 空消息 / 重置 / 拦截（和流式共用一套前置逻辑）
-        early, prepared = await self._prepare(frame)
+        early, prepared = await self._prepare(frame, has_images=bool(images))
         if early is not None:
             return early
         assert prepared is not None  # early 为 None 时 prepared 必非空
@@ -307,6 +332,9 @@ class MessagePipeline:
         async def _grab_usage(usage, tool_calls) -> None:
             captured["usage"] = usage + pre_usage if pre_usage else usage
             captured["tool_calls"] = tool_calls
+
+        if images:
+            extra = {**extra, "images": images}
 
         try:
             reply = await self.engine.chat(
@@ -355,8 +383,16 @@ class MessagePipeline:
 
         reply = await self.hooks.before_reply(reply, ctx)
 
-        # 7. 存历史，供下一轮做上下文
-        self._save_turn(session_key, content, reply, turn_log)
+        # 7. 存历史，供下一轮做上下文。图片本身不进历史，只留一句说明
+        saved_content = content
+        if images:
+            where = "、".join(image_paths or [])
+            saved_content = (
+                f"{content}\n[附图 {len(images)} 张"
+                + (f"，已存为 {where}" if where else "")
+                + "；图片只在这一轮发给过模型]"
+            )
+        self._save_turn(session_key, saved_content, reply, turn_log)
         logger.info(
             "已回复 userid=%s，会话 %s 现有 %d 轮历史",
             raw_userid,
@@ -730,6 +766,91 @@ def serve_api_gateway(bots_dir: str | Path, port: int = 9000) -> None:
         logger.info("多 Agent 网关已停止")
 
 
+def wecom_message_handlers(
+    config: BotConfig,
+    pipeline: MessagePipeline,
+    *,
+    reply_stream: Callable[..., Awaitable[Any]],
+    new_stream_id: Callable[[], str],
+    download: Any = None,
+) -> dict[str, Callable[[dict[str, Any]], Awaitable[None]]]:
+    """
+    企微各类消息的处理函数：{SDK 事件名: 处理函数}。
+
+    - message.text  文字，进模型
+    - message.file  文件，下载存进会话目录，回一句「已收到」，不进模型
+    - message.image / message.mixed  图片、图文混排，连同文字交给模型（要开 llm.vision）
+
+    同一个会话的消息按到达顺序一条一条处理（用户发完文件紧接着问问题时，文件先存完）。
+    reply_stream / new_stream_id 由 SDK 提供；download 只在测试里替换。
+    """
+    from botkit import wecom_media
+
+    download_fn = download or wecom_media.download_media
+    locks = wecom_media.KeyedLocks()
+
+    def with_links(reply: Reply) -> str:
+        text = reply.text
+        # 本轮有产出物时，回复末尾带上下载链接。链接要 api 启用（下载路由才存在）
+        # 且配了 api.public_base_url（企微里用户点的是公网/内网可达的地址）才会有。
+        if reply.artifacts and config.api.enabled and config.api.public_base_url:
+            try:
+                items = artifact_links.with_links(
+                    config, reply.artifacts, config.api.public_base_url
+                )
+                text += artifact_links.links_text(items, config.local_tools.retention_days)
+            except Exception:
+                logger.exception("生成产出物下载链接失败，回复里不带链接")
+        return text
+
+    def ordered(
+        work: Callable[[dict[str, Any], Callable[[str], Awaitable[None]]], Awaitable[Any]],
+    ) -> Callable[[dict[str, Any]], Awaitable[None]]:
+        async def handler(frame: dict[str, Any]) -> None:
+            stream_id = new_stream_id()
+
+            async def on_progress(label: str) -> None:
+                # 中间进度用 finish=False 刷新同一条流式消息。
+                # 推送失败不该影响主流程，用户最多是看不到进度提示。
+                try:
+                    await reply_stream(frame, stream_id, label, False)
+                except Exception as e:
+                    logger.debug("推送进度失败（忽略）：%s", e)
+
+            async with locks.hold(pipeline.sessions.key_for(frame)):
+                try:
+                    result = await work(frame, on_progress)
+                except Exception:
+                    logger.exception("处理企微消息时出错")
+                    result = config.messages.error
+            text = result if isinstance(result, str) else with_links(result)
+            try:
+                await reply_stream(frame, stream_id, text, True)
+            except Exception:
+                logger.exception("发送回复失败，本轮回复丢失")
+
+        return handler
+
+    async def text_work(frame, on_progress):
+        return await pipeline.handle(frame, on_progress=on_progress, source="wecom")
+
+    async def file_work(frame, on_progress):
+        await on_progress("正在接收文件...")
+        return await wecom_media.handle_file(pipeline, frame, download_fn)
+
+    async def image_work(frame, on_progress):
+        return await wecom_media.handle_image_message(
+            pipeline, frame, download_fn, on_progress=on_progress
+        )
+
+    return {
+        "message.text": ordered(text_work),
+        "message.file": ordered(file_work),
+        "message.image": ordered(image_work),
+        "message.mixed": ordered(image_work),
+    }
+
+
 def run_bot(config: BotConfig) -> None:
     """
     启动Agent，阻塞直到进程被中断。
@@ -783,35 +904,12 @@ def run_bot(config: BotConfig) -> None:
 
     # -- 消息 ----------------------------------------------------------
 
-    async def on_text(frame: dict[str, Any]) -> None:
-        stream_id = generate_req_id("stream")
-
-        async def on_progress(label: str) -> None:
-            # 中间进度用 finish=False 刷新同一条流式消息。
-            # 推送失败不该影响主流程，用户最多是看不到进度提示。
-            try:
-                await ws_client.reply_stream(frame, stream_id, label, False)
-            except Exception as e:
-                logger.debug("推送进度失败（忽略）：%s", e)
-
-        reply = await pipeline.handle(frame, on_progress=on_progress, source="wecom")
-
-        text = reply.text
-        # 本轮有产出物时，回复末尾带上下载链接。链接要 api 启用（下载路由才存在）
-        # 且配了 api.public_base_url（企微里用户点的是公网/内网可达的地址）才会有。
-        if reply.artifacts and config.api.enabled and config.api.public_base_url:
-            try:
-                items = artifact_links.with_links(
-                    config, reply.artifacts, config.api.public_base_url
-                )
-                text += artifact_links.links_text(items, config.local_tools.retention_days)
-            except Exception:
-                logger.exception("生成产出物下载链接失败，回复里不带链接")
-
-        try:
-            await ws_client.reply_stream(frame, stream_id, text, True)
-        except Exception:
-            logger.exception("发送回复失败，本轮回复丢失")
+    message_handlers = wecom_message_handlers(
+        config,
+        pipeline,
+        reply_stream=ws_client.reply_stream,
+        new_stream_id=lambda: generate_req_id("stream"),
+    )
 
     async def on_enter_chat(frame: dict[str, Any]) -> None:
         try:
@@ -828,7 +926,8 @@ def run_bot(config: BotConfig) -> None:
     ws_client.on("authenticated", on_authenticated)
     ws_client.on("disconnected", on_disconnected)
     ws_client.on("error", on_error)
-    ws_client.on("message.text", on_text)
+    for event, handler in message_handlers.items():
+        ws_client.on(event, handler)
     ws_client.on("event.enter_chat", on_enter_chat)
 
     if config.api.enabled:

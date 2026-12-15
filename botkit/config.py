@@ -220,6 +220,9 @@ class LlmConfig:
     # 单个工具结果最多把多少字符交给模型，超出的部分截掉并注明。
     # 防止一个工具返回整张大表就撑爆上下文、烧掉 token。对所有工具（MCP 和本地）生效。
     max_tool_result_chars: int = 20000
+    # 模型能不能看图。开着时，用户在企微里发的图片会连同文字一起交给模型；
+    # 关着时回复「暂时看不了图片」，不会把图片发给不支持的模型导致报错
+    vision: bool = False
     # 单次回复最多生成多少 token。None = 不限制（由端点自己的默认值决定）。
     #
     # 各模型上限差异很大（旧 Claude 3 只有 4096，当前 Claude 新模型可到 128000），
@@ -750,6 +753,7 @@ def _parse_llm(raw: Any) -> LlmConfig:
             "max_tool_result_chars",
             "max_tokens",
             "http_proxy",
+            "vision",
         },
         "llm",
     )
@@ -782,6 +786,15 @@ def _parse_llm(raw: Any) -> LlmConfig:
             "  change to: " + fixed,
         ))
 
+    vision = data.get("vision", False)
+    if vision is None:
+        vision = False
+    if not isinstance(vision, bool):
+        raise ConfigError(_m(
+            f"llm.vision 应该是 true 或 false，当前是 {type(vision).__name__}",
+            f"llm.vision should be true or false, but is {type(vision).__name__}",
+        ))
+
     # max_tokens 省略 = 不限制（见 LlmConfig 里的说明）。配了就必须是正整数。
     max_tokens: int | None = None
     if data.get("max_tokens") is not None:
@@ -806,6 +819,7 @@ def _parse_llm(raw: Any) -> LlmConfig:
         ),
         max_tokens=max_tokens,
         http_proxy=_opt_str(data, "http_proxy", "llm", None),
+        vision=vision,
     )
 
 
@@ -1787,6 +1801,7 @@ def config_summary(cfg: BotConfig) -> str:
     lines.append(f"  超时(秒)       : {cfg.llm.timeout_seconds:g}")
     lines.append(f"  最大工具轮次   : {cfg.llm.max_tool_rounds}")
     lines.append(f"  工具结果上限   : {cfg.llm.max_tool_result_chars} 字")
+    lines.append(f"  识图           : {'开（企微里发的图片会交给模型）' if cfg.llm.vision else '关'}")
     lines.append("")
     lines.append("[提示词]")
     lines.append(f"  来源           : {cfg.prompt_source}")
@@ -1921,6 +1936,7 @@ def _config_summary_en(cfg: BotConfig) -> str:
     lines.append(f"  timeout (s)   : {cfg.llm.timeout_seconds:g}")
     lines.append(f"  max tool rounds: {cfg.llm.max_tool_rounds}")
     lines.append(f"  tool result cap: {cfg.llm.max_tool_result_chars} chars")
+    lines.append(f"  vision        : {'on (images sent in WeCom go to the model)' if cfg.llm.vision else 'off'}")
     lines.append("")
     lines.append("[Prompt]")
     lines.append(f"  source        : {cfg.prompt_source}")

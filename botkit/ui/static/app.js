@@ -370,6 +370,12 @@ function renderLlm() {
       placeholder: "20000",
       note: t("llm.result_cap_note"),
     }),
+    checkboxField({
+      path: "llm.vision",
+      label: t("llm.vision_label"),
+      note: t("llm.vision_note"),
+      fallback: false,
+    }),
     textField({
       path: "llm.max_tokens",
       label: t("llm.max_tokens_label"),

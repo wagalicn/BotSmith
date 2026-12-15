@@ -256,6 +256,10 @@ def _dump_llm(values: dict[str, Any]) -> list[str]:
     result_chars = _get(llm, "max_tool_result_chars", "")
     if result_chars not in ("", None, LlmConfig.max_tool_result_chars):
         lines.extend(_kv("max_tool_result_chars", result_chars, 2))
+    # 识图：开了才写
+    if _get(llm, "vision", False) is True:
+        lines.extend(_comment("vision 模型能看图：企微里发的图片会交给模型", 2))
+        lines.extend(_kv("vision", True, 2))
     return lines
 
 
