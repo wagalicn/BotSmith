@@ -472,7 +472,18 @@ function renderTools() {
 }
 
 // 框架自带的本地工具。名字以后端 options.valid.local_tools 为准，取不到时用这份兜底
-const LOCAL_TOOL_FALLBACK = ["write_text_file", "read_text_file", "list_files"];
+const LOCAL_TOOL_FALLBACK = [
+  "write_text_file",
+  "read_text_file",
+  "list_files",
+  "write_docx",
+  "read_docx",
+  "edit_docx",
+  "write_xlsx",
+  "read_xlsx",
+  "edit_xlsx",
+  "render_mermaid",
+];
 
 function localToolNames() {
   const fromServer = state.options?.valid?.local_tools;
@@ -533,6 +544,13 @@ function renderLocalTools() {
     write_text_file: t("tools.local_write"),
     read_text_file: t("tools.local_read"),
     list_files: t("tools.local_list"),
+    write_docx: t("tools.local_write_docx"),
+    read_docx: t("tools.local_read_docx"),
+    edit_docx: t("tools.local_edit_docx"),
+    write_xlsx: t("tools.local_write_xlsx"),
+    read_xlsx: t("tools.local_read_xlsx"),
+    edit_xlsx: t("tools.local_edit_xlsx"),
+    render_mermaid: t("tools.local_render_mermaid"),
   };
   for (const name of localToolNames()) {
     const input = el("input", {

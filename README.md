@@ -119,7 +119,9 @@ GET  http://<服务器IP>:<port>/.well-known/agent-card.json   # Agent 名片，
 - **连接复用**：一轮对话内 MCP 只握手一次
 - **多 MCP 服务端**：工具自动路由，一个挂了不影响其他
 - **本地工具**：自带 `write_text_file` / `read_text_file` / `list_files`，在配置里按名启用，
-  可生成 Markdown / HTML 报告；文件只能读写工作目录内，Word / Excel 后续补
+  可生成 Markdown / HTML 报告；文件只能读写工作目录内。另有 `write_docx` / `read_docx` / `edit_docx` /
+  `write_xlsx` / `read_xlsx` / `edit_xlsx`（Word、Excel，需 `pip install 'botsmith[office]'`）：
+  读写之外可在原文件上修改、插表格和 mermaid 图，Excel 和 CSV 防公式注入
 - **工具结果上限**：`llm.max_tool_result_chars`，工具一次返回整张大表也不会撑爆上下文
 - **产出物按需注入与下载**：每个会话独立目录，每轮只把产出物清单拼进上下文，内容按需分段读；
   `/chat` 和企微回复带签名下载链接（默认 7 天有效，到期自动清理）

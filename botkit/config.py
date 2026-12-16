@@ -87,7 +87,20 @@ MAX_CONTEXT_TOKENS = 1_000_000
 VALID_IDENTITY_SOURCES = ("wecom_userid", "hook")
 VALID_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 # 框架自带、可在 local_tools.enabled 里启用的本地工具
-VALID_LOCAL_TOOLS = ("write_text_file", "read_text_file", "list_files")
+VALID_LOCAL_TOOLS = (
+    "write_text_file",
+    "read_text_file",
+    "list_files",
+    # Word / Excel，需要安装可选依赖：pip install 'botsmith[office]'
+    "write_docx",
+    "read_docx",
+    "edit_docx",
+    "write_xlsx",
+    "read_xlsx",
+    "edit_xlsx",
+    # 把 mermaid 源码渲染成 PNG（要先运行 python -m botkit setup-mermaid）
+    "render_mermaid",
+)
 
 # 顶层允许的 key，写错会直接报错而不是被静默忽略
 _TOP_LEVEL_KEYS = {

@@ -124,6 +124,12 @@ def _cmd_serve_api(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_setup_mermaid(args: argparse.Namespace) -> int:
+    from botkit import office_mermaid
+
+    return office_mermaid.setup(lambda msg: print(msg, flush=True))
+
+
 def _cmd_ui(args: argparse.Namespace) -> int:
     from botkit.ui import serve
 
@@ -246,6 +252,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="目标目录已存在时也继续（会覆盖同名文件）",
     )
     p_new.set_defaults(func=_cmd_new)
+
+    p_mm = sub.add_parser(
+        "setup-mermaid",
+        help="安装 mermaid 渲染器，让 Agent 能在 Word 里画流程图等（需要 Node.js 和 Chrome/Edge）",
+    )
+    p_mm.set_defaults(func=_cmd_setup_mermaid)
 
     return parser
 

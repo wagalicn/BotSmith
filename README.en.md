@@ -120,7 +120,9 @@ Built in, so you don't have to worry about it:
 - **Connection reuse**: MCP handshakes only once within a conversation turn
 - **Multiple MCP servers**: tools are routed automatically; one going down doesn't affect the others
 - **Local tools**: built-in `write_text_file` / `read_text_file` / `list_files`, enabled by name in config,
-  to generate Markdown / HTML reports; files can only be read/written inside the working directory, Word / Excel come later
+  to generate Markdown / HTML reports; files can only be read/written inside the working directory. There are also `write_docx` / `read_docx` / `edit_docx` /
+  `write_xlsx` / `read_xlsx` / `edit_xlsx` (Word and Excel, needs `pip install 'botsmith[office]'`):
+  besides reading and writing they change a file in place and insert tables and mermaid diagrams, with formula injection defense for Excel and CSV
 - **Tool result cap**: `llm.max_tool_result_chars`, so a tool returning a whole big table can't blow up the context
 - **On-demand artifacts and downloads**: one directory per session, only an artifact manifest goes into the context each turn and contents are read in chunks on demand;
   `/chat` and WeCom replies carry signed download links (valid 7 days by default, cleaned up after that)

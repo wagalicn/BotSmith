@@ -278,7 +278,9 @@ def _dump_local_tools(values: dict[str, Any]) -> list[str]:
         "retention_days 默认 7：产出物保留天数，也是下载链接的有效期，到期自动清理\n"
         "max_upload_files / max_upload_total_bytes：用户一次最多上传几个文件、合计多大\n"
         "max_workspace_bytes：每个会话目录里文件总量的上限（写入、追加、上传都检查）\n"
-        "文件类工具只能读写 workdir（Agent 目录下的相对路径）里的文本文件，\n"
+        "write_docx / read_docx / edit_docx / write_xlsx / read_xlsx / edit_xlsx 要先装依赖：\n"
+        "  pip install 'botsmith[office]'；Word 里画 mermaid 图还要装渲染器（见文档）\n"
+        "文件类工具只能读写 workdir（Agent 目录下的相对路径）里的文件，\n"
         "不要把 workdir 里的产出提交到 git。",
     )
     lines.append("local_tools:")

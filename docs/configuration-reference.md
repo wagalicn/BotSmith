@@ -62,7 +62,7 @@ When something is misconfigured, `python -m botkit validate <bot dir>` points ou
 | `mcp.servers[].identity_header` | no | `X-MCP-Identity` | Identity pass-through header, blank = don't send |
 | `mcp.servers[].allow_tools` | no | `[]` (all open) | Tool whitelist |
 | `mcp.servers[].deny_tools` | no | `[]` | Tool blacklist |
-| `local_tools.enabled` | no | `[]` (off) | Built-in local tools to enable: `write_text_file` / `read_text_file` / `list_files` |
+| `local_tools.enabled` | no | `[]` (off) | Built-in local tools to enable: `write_text_file` / `read_text_file` / `list_files` / `write_docx` / `read_docx` / `edit_docx` / `write_xlsx` / `read_xlsx` / `edit_xlsx` (these six need `botsmith[office]` installed) / `render_mermaid` (run `python -m botkit setup-mermaid` first) |
 | `local_tools.workdir` | no | `files` | Working directory for the file tools, relative to the Agent directory |
 | `local_tools.max_file_bytes` | no | `5242880` (5MB) | Byte limit for one file read, write or upload |
 | `local_tools.max_upload_files` | no | `5` | Most files a user can upload at once |
@@ -694,6 +694,8 @@ Built-in tools that run in-process, with no separate MCP server needed. The whol
 ```yaml
 local_tools:
   enabled: [write_text_file, read_text_file, list_files]
+  # for Word / Excel add: write_docx, read_docx, edit_docx, write_xlsx, read_xlsx, edit_xlsx
+  # for diagrams in documents add: render_mermaid (run python -m botkit setup-mermaid first)
   workdir: files
   max_file_bytes: 5242880
   session_isolation: true
@@ -712,6 +714,13 @@ On a name clash with an MCP tool, the local tool wins.
 | `write_text_file` | Write a text file, for Markdown / HTML reports, CSV, etc. Refuses when the file exists unless `overwrite=true`; `append=true` adds to the end |
 | `read_text_file` | Read a text file; supports `offset` / `limit` for chunked reads |
 | `list_files` | List files and sizes in the working directory, up to 200 entries |
+| `write_docx` | Create a Word document. The model writes Markdown and the framework converts it to `.docx`. `append=true` adds to the end, for long documents written in parts |
+| `read_docx` | Read the content of a Word document (bold, italic, links and tables kept); supports `offset` / `limit` for chunked reads |
+| `edit_docx` | Change an existing Word document: replace text, add / replace / delete sections by heading, edit tables. Saved only if all operations succeed |
+| `write_xlsx` | Create an Excel workbook from an array of sheets (name, header, data rows). `append=true` adds rows to an existing workbook |
+| `read_xlsx` | Read an Excel workbook by sheet, paged by rows, with row numbers |
+| `edit_xlsx` | Change an existing Excel workbook: set cells, insert / delete rows (formula references follow), add / rename / delete sheets. Saved only if all operations succeed |
+| `render_mermaid` | Render mermaid source to a PNG in the working directory, to be referenced from Word with `![caption](path)`. Run `python -m botkit setup-mermaid` first |
 
 **Write and read long documents in chunks**; there is a cap on how much one call can handle:
 
@@ -731,7 +740,8 @@ On a name clash with an MCP tool, the local tool wins.
 
 - Only relative paths; absolute paths, drive letters, `..` and `:` (including NTFS alternate data streams) are rejected.
 - After resolution the path must still be inside `workdir`; symlinks pointing outside are rejected too.
-- Only `.md` `.html` `.htm` `.txt` `.csv` `.json` are allowed, so no `.py` / `.bat` style executables can be written.
+- The text tools allow only `.md` `.html` `.htm` `.txt` `.csv` `.json`, the Word / Excel tools only `.docx` / `.xlsx`, so no `.py` / `.bat` style
+  executables can be written. The text tools can't read `.docx` / `.xlsx`, and the other way round.
 - One file may not exceed `max_file_bytes` and a session directory may not exceed `max_workspace_bytes`; writes go to a temp file first and are then swapped in, so a failed write leaves no partial file.
 - `workdir` cannot be the Agent directory itself, nor escape it.
 
@@ -760,7 +770,7 @@ delete files at once; when the same session key returns within the retention per
 ### User uploads
 
 Users can hand files to the Agent. An uploaded file is stored in the working directory of **that session** and registered in the artifact manifest
-with the fixed note "user upload"; on the next turn the model sees it in the manifest and reads it in chunks with `read_text_file`. Two entries exist today,
+with the fixed note "user upload"; on the next turn the model sees it in the manifest and reads it with `read_text_file` (`read_docx` / `read_xlsx` for Word / Excel). Two entries exist today,
 both calling the same storage entry:
 
 - **Preview window**: the "Upload files" button.
@@ -770,7 +780,12 @@ both calling the same storage entry:
 
 `/chat` uploads come later.
 
-- **Text files only**: `.md` `.html` `.htm` `.txt` `.csv` `.json`. `.docx` and `.xlsx` will be allowed once the Word and Excel tools exist.
+- **Accepted types**: text `.md` `.html` `.htm` `.txt` `.csv` `.json`, and Word / Excel `.docx` `.xlsx`.
+  The old `.doc` `.xls` and macro-enabled `.docm` `.xlsm` are not accepted; ask the user to save as the new format in Office.
+  `.docx` / `.xlsx` are checked by content, not by extension: it must be a real zip archive containing the key Word / Excel parts;
+  encrypted files, files with macros, archives with more than 2000 entries or more than 100MB uncompressed (zip bombs) are rejected.
+  They are stored byte for byte, no encoding conversion, and checked again when read. For the model to read them,
+  enable `read_docx` / `read_xlsx`; otherwise the files just sit in the directory.
 - **Limits**; if any one is exceeded the **whole batch is rejected**, never half stored, and the error says which one:
   - One file at most `max_file_bytes` (default 5MB).
   - At most `max_upload_files` files per upload (default 5), together at most `max_upload_total_bytes` (default 20MB).
@@ -831,7 +846,148 @@ artifacts by workspace can reuse it, not limited to a single session.
 Content generated by the model is written to the file as-is. If an HTML report embeds user input, treat it as untrusted before opening it.
 Don't commit what's in `workdir` to git.
 
-Word and Excel are not supported yet; they will come later as separate tools.
+### Word and Excel tools
+
+`write_docx`, `read_docx`, `edit_docx`, `write_xlsx`, `read_xlsx`, `edit_xlsx`. Enable them by name in `local_tools.enabled`. Sandbox, size limits, artifact manifest,
+session isolation, retention and download links are exactly the same as for the text tools.
+
+**Changing a document over several turns does not mean rewriting it**: create with `write_docx` / `write_xlsx` in the first turn, then change the same file with
+`edit_docx` / `edit_xlsx` in later turns, or add to the end with `append=true`. All operations of an `edit_*` call run in memory and **the file is saved only if all succeed**;
+if any step fails, the file is untouched. Pass `save_as` to save the result as a new file and leave the original alone.
+
+**An optional dependency is required**: `pip install 'botsmith[office]'` (installs `python-docx`, `openpyxl`, `defusedxml`).
+If these tools are enabled without it, the Agent fails at startup with a message saying how to install; it never skips them silently.
+
+**`write_docx`**: the model writes Markdown and the framework converts it to Word.
+
+- Supported: headings (levels 1–6), paragraphs, bullet and numbered lists (nestable), tables, bold, italic, inline code, code blocks, quotes,
+  horizontal rules, `[text](https://…)` links. Only `http(s)` and `mailto` links become clickable;
+  other schemes (`javascript:`, `file:`, …) are shown as plain text.
+- **Tables**: the header row is shaded and repeats across pages, rows don't split across pages; column widths are proportional to content and the font shrinks
+  with many columns (9 pt for 6–8 columns, 8 pt beyond); write a line break inside a cell as `<br>`; bold, code and links work inside cells. Merged cells are not supported.
+- **Images**: a line of its own, `![caption](images/a.png)`, inserts a PNG / JPG / GIF from the working directory, scaled down to the text width, with the caption underneath.
+  Network addresses are not supported (nothing is downloaded).
+- **Mermaid diagrams**: a ```` ```mermaid Diagram title ```` code block is rendered to an image and inserted; the source is also kept in the picture's alt text,
+  so a later `read_docx` can restore it for further editing. A renderer must be installed, see "Mermaid rendering" below.
+  If rendering fails (syntax error, no renderer, timeout) **the whole write is rejected** and the original error goes back to the model to fix; you never get a document with a missing diagram.
+  At most 20 images per call, of which at most 5 mermaid; identical diagrams are rendered once.
+- A new document is A4, Calibri for Latin text and Microsoft YaHei for Chinese (Word substitutes a similar font if the machine lacks it).
+- Long documents are written in parts: create with the first part, then `append=true` for each following part. When appending to a docx not made by the
+  framework, styles that are missing (headings, lists, table borders) degrade to plain formatting instead of failing. Numbered-list numbers are written into the
+  text as in the Markdown; Word's automatic numbering is not used because it keeps counting across different lists in one document.
+- The file is built in memory, and written atomically only after the size and directory quota checks pass; on a violation the original is unchanged.
+
+**`read_docx`**: extracts the body in document order as Markdown-style text, chunked by characters like `read_text_file`; every result states whether it was read to the end.
+
+- Headings become `#`, list items `-`; **bold `**x**`, italic `*x*`, inline code and links `[text](url)` are kept**. Headings and header rows that are entirely bold get no asterisks.
+- **Tables** are preceded by "[表 N]" (top-level tables only), the number `edit_docx` uses. Multiple lines or paragraphs in a cell are joined with `<br>`, list items get a `•`,
+  pipes are escaped as `\|`, and a nested table is flattened to `[嵌套表：…]`. Merged cells can't be expressed in Markdown: the merged area has content only in its top-left cell and the rest shows empty,
+  with a note after the table. Body text and tables inside content controls (Word's fill-in boxes) are read too.
+- **Image content can't be read**, only the position: `[图 N: alt text, W×Hcm. content not readable]`, the alt text being the picture's "alternative text".
+  A mermaid-generated diagram restores its ```` ```mermaid ```` source. Letting the model understand image content would mean handing the picture to a vision model, which isn't done yet.
+- Tracked changes: accepted insertions are read, deleted text is not. Headers, footers, comments, footnotes and text boxes are not read.
+
+**`edit_docx`**: an `operations` array run in order, at most 100.
+
+| op | Parameters | Effect |
+|---|---|---|
+| `replace_text` | `find` `replace` `match_case` (default true) `scope` (`body` or `all`, `all` includes headers and footers) | Replace text. Word often splits a sentence into several formatting pieces; matching here is on the whole paragraph, and the replacement takes the formatting where the match starts. An error if nothing is found |
+| `insert_after` | `heading` `markdown` `where` (`end` of the section, default; `start` right after the heading) `occurrence` | Insert content into the section under a heading; same syntax as `write_docx`, images and mermaid included |
+| `replace_section` | `heading` `markdown` | Keep the heading and replace the whole content of the section |
+| `delete_section` | `heading` | Delete the heading and the whole section |
+| `set_cell` | `table` `row` `col` `text` | Edit a table cell, keeping the format of its first text piece |
+| `add_table_row` | `table` `cells` `after_row` | Add a row, copying the format of `after_row` (default the last row) |
+| `delete_table_row` | `table` `row` | Delete a row |
+
+A section runs from a heading to just before the next heading of the same or higher level; sub-headings belong to it. `heading` is matched exactly against the whole text first, then by containment;
+several matches are an error that lists them, so write the full heading or use `occurrence`. A section containing a section break (page break, portrait/landscape switch) can't be replaced or deleted as a whole.
+A table with merged cells can't have rows deleted, nor a row with merges copied. Table numbers match "[表 N]" in `read_docx`.
+
+**`write_xlsx`**: pass a `sheets` array of `{name, header, rows}`.
+
+- The header is bold with a frozen first row and a filter; column widths are estimated from the content (Chinese counts double, clamped to 8–60).
+- A cell can be a string, number, boolean or `null`. **Strings are always stored as text**: a string starting with `=` `+` `-` `@` is only text and is
+  never evaluated by Excel (formula injection defense, e.g. `=cmd|' /C calc'!A0`). Pass numbers as numbers, not strings;
+  pass dates as text like `"2026-11-30"`, the framework doesn't convert them to dates.
+- **A formula must be written explicitly as `{"formula": "=SUM(B2:B10)"}`** and must pass validation: only allowlisted functions
+  (`SUM` `AVERAGE` `COUNT` `COUNTA` `MIN` `MAX` `MEDIAN` `ABS` `ROUND` `ROUNDUP` `ROUNDDOWN` `IF` `AND` `OR` `NOT` `IFERROR`
+  `SUMIF` `SUMIFS` `COUNTIF` `COUNTIFS` `AVERAGEIF` `SUMPRODUCT` `LEFT` `RIGHT` `MID` `LEN` `UPPER` `LOWER` `TRIM`
+  `CONCATENATE` `TEXT` `VLOOKUP` `HLOOKUP` `INDEX` `MATCH` `TODAY` `DATE` `YEAR` `MONTH` `DAY`),
+  none of `[ ] { } | \ @` (external workbook references, array constants, DDE), at most 200 characters, balanced parentheses and quotes.
+  `HYPERLINK`, `WEBSERVICE`, `INDIRECT`, `EXEC` and the like are not on the list and are rejected. A header cell cannot be a formula.
+- Limits: at most 20 sheets, 100 columns per row, 200,000 cells per call; sheet names are checked against Excel's rules.
+- `append=true` adds to an existing workbook: data for a sheet of the same name goes after its existing rows (its `header` is ignored); a missing sheet is created.
+  Appending and editing re-save the whole workbook. Charts and images that openpyxl can read are kept (chart styling details may be lost);
+  **shapes, text boxes, form controls, slicers and embedded objects are lost**, so a workbook containing them is refused for direct changes, see `edit_xlsx` below.
+- A formula is stored without a computed result. Excel calculates it on open, but in **Protected View** (the default for files downloaded from a browser or WeCom)
+  it does not recalculate, so formula cells may show empty or 0 until the user clicks "Enable Editing"; previews on phones and inside WeCom usually show no values either.
+  `read_xlsx` on a file just generated by the program shows formula cells as empty too. When asked for the result, the model should work it out from the formula itself.
+
+**`read_xlsx`**: returns one slice of rows from one sheet; each line starts with the row number and cells are separated by ` | `.
+The top lists all sheet names with approximate sizes. By default it reads the first 100 rows of the first sheet (`max_rows` up to 500);
+page with `start_row`, and the end of the result gives the next `start_row` to pass. Cell text over 200 characters is cut, only the first 50 columns
+are shown, dates are ISO formatted, and formulas show the value computed at the last save (`formulas=true` shows the formula itself).
+
+**`edit_xlsx`**: an `operations` array run in order, at most 100; rows and columns count from 1.
+
+| op | Parameters | Effect |
+|---|---|---|
+| `set` | `sheet` `cell` (e.g. `B3`) `value` | Set one cell. `value` follows `write_xlsx` (strings stored as text, formulas as `{"formula": …}`); `null` clears it |
+| `set_rows` | `sheet` `start_cell` `rows` | Write a block of data starting at a cell |
+| `insert_rows` | `sheet` `at` `count` (default 1) | Insert empty rows before row `at` |
+| `delete_rows` | `sheet` `at` `count` (default 1) | Delete rows starting at row `at` |
+| `add_sheet` | `name` `header` `rows` | New sheet, styled like `write_xlsx` |
+| `rename_sheet` | `sheet` `new_name` | Rename |
+| `delete_sheet` | `sheet` | Delete; the last sheet can't be deleted |
+
+- **When rows are inserted or deleted, row references in every formula of the workbook are adjusted** (same sheet, cross sheet and absolute references; inserting inside a range widens it).
+  If a deleted row holds a cell that a formula references, the call is refused and names the formula, because it would become `#REF!`.
+- Things openpyxl does not adjust make **row insertion and deletion refused**: merged cells, conditional formatting, data validation, table objects (Ctrl+T), and names that refer to the sheet.
+  Use `set` / `set_rows` instead, or do it by hand in Excel. A sheet referenced by formulas can't be renamed or deleted.
+- Setting a cell inside a merged range other than its top-left is an error.
+- **A workbook containing shapes, text boxes, controls, slicers or embedded objects would lose them on a direct change, so it is refused.** Pass `save_as` to save a new file and leave the original alone;
+  the result says what is missing from the new file. Without Pillow installed, pictures in the workbook count as this kind too.
+- Editing a workbook with charts keeps the charts.
+
+**Mermaid rendering**: mermaid diagrams in `write_docx` / `edit_docx`, and the `render_mermaid` tool, are rendered by mermaid-cli. The framework does not bundle it; install it on the server with one command:
+
+```
+python -m botkit setup-mermaid
+```
+
+It needs Node.js and Chrome or Edge. The command installs mermaid-cli under the user directory in `~/.botkit/mermaid` (nothing global is touched; `BOTKIT_HOME` moves the location),
+does not download another browser if the machine has one, and renders a small diagram at the end to confirm it works. **Restart the Agent afterwards** (tool descriptions are built at startup).
+
+The framework looks for `mmdc` in this order: the environment variable `BOTKIT_MMDC` (full path), `mmdc` on `PATH`, the install location above.
+It looks for a browser in this order: the environment variable `PUPPETEER_EXECUTABLE_PATH`, then Chrome / Edge / Chromium in their usual places.
+Running the browser as root in a Linux container usually needs the sandbox off: put `{"args": ["--no-sandbox"]}` in a JSON file and point the framework at it with the environment variable `BOTKIT_MMDC_PUPPETEER_CONFIG`.
+The server needs Chinese fonts or Chinese text in diagrams shows as boxes.
+
+**Two ways to use it**:
+- Write a ```` ```mermaid ```` code block directly in the Markdown of `write_docx` / `edit_docx`, one step into the document.
+- First render with `render_mermaid` (`path` a `.png`, `source` the mermaid text) into the working directory, then insert with `![caption](images/xx.png)`.
+  Good for confirming the diagram is right before writing the document, reusing one diagram in several places, or when the user wants the picture itself (the image can be downloaded).
+
+Without a renderer, the description of `write_docx` says diagrams can't be drawn, tells the model not to substitute character art and to put the mermaid source in a ```` ```text ```` block and tell the user instead;
+writing a mermaid block anyway is refused with the install command.
+No model-generated content appears on the command line when rendering (the source goes through a temp file, no shell), `securityLevel=strict` is fixed
+(no click events or arbitrary HTML; `%%{init}%%` in a diagram can't change it), and there are limits on time (45 s), source length (20,000 characters),
+image size (3MB) and dimensions (8000 px), with at most 2 renders at once. Each diagram starts a browser, which takes a few seconds.
+
+**Security**:
+
+- Before any `.docx` / `.xlsx` is opened the archive is checked: at most 2000 entries, at most 100MB uncompressed, not encrypted, no macros (`vbaProject.bin`),
+  and it contains the key Word / Excel parts. This applies to both upload and read.
+- Excel is read in read-only streaming mode, only the requested rows; `defusedxml` is a dependency, which `openpyxl` uses to parse XML, against entity expansion.
+- Uploaded Word / Excel files are marked "user upload" like uploaded text, and reads carry the "content is untrusted" reminder.
+- **CSV formula injection defense**: when `write_text_file` writes a `.csv`, a cell starting with `=`, `@`, a tab or a carriage return gets a `'` put in front,
+  so Excel won't run it as a formula on open; a cell starting with `+` or `-` gets one only if what follows is not a number, so data like `-5` or `+3.2` is untouched.
+  Only the part being written is processed, so appending in parts works too; quotes, line breaks and delimiters (comma and semicolon) are kept as they are.
+  The cost: Excel shows an extra `'` in such cells. For tables people will read, `write_xlsx` is still the better choice.
+- Edit tools do all their operations in memory and write back only if all succeed; with `save_as` the original is untouched.
+
+**Not supported yet**: filling a template (replacing `{{field}}` placeholders; planned as a separate feature), letting the model understand image content, merged cells in Word,
+reading headers / footers / comments / footnotes / text boxes, Excel charts and style customization, old `.doc` / `.xls`, macro-enabled files.
 
 ---
 
