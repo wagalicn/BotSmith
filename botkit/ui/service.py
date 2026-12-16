@@ -18,6 +18,7 @@ import asyncio
 import logging
 import os
 import re
+import secrets
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -30,8 +31,11 @@ from botkit.config import (
     SKILLS_DIRNAME,
     ConfigError,
     VALID_IDENTITY_SOURCES,
+    SESSION_PRESETS,
     VALID_LLM_CLIENTS,
+    VALID_LOCAL_TOOLS,
     VALID_LOG_LEVELS,
+    VALID_SESSION_MODES,
     VALID_SESSION_SCOPES,
     config_summary,
     get_message_lang,
@@ -40,6 +44,10 @@ from botkit.config import (
     safe_bot_file,
     set_message_lang,
 )
+from botkit.config import _parse_api as parse_api  # 页面保存前复用配置解析的校验
+from botkit.config import _parse_local_tools as parse_local_tools
+from botkit.config import _parse_session as parse_session
+from botkit.local_tools import LocalToolError, build_local_tools
 from botkit.mcp_client import McpError, McpToolClient, describe_exception
 from botkit.scaffold import ScaffoldError, create_bot, validate_name
 from botkit.yaml_writer import dump_bot_yaml
@@ -851,6 +859,7 @@ def _check_values(values: dict[str, Any]) -> None:
 
     enum("llm", "client", VALID_LLM_CLIENTS)
     enum("session", "scope", VALID_SESSION_SCOPES)
+    enum("session", "mode", VALID_SESSION_MODES)
     enum("identity", "source", VALID_IDENTITY_SOURCES)
 
     api = values.get("api")
@@ -861,6 +870,28 @@ def _check_values(values: dict[str, Any]) -> None:
                 "开启对外接口时必须填写鉴权 token",
                 "An authentication token is required when the external API is enabled",
             ))
+
+    # 本地工具、下载地址、工具结果上限：直接复用配置解析的校验，页面和启动时报的错一致。
+    # 页面里清空数字框会得到 null，等同于没填（用默认值），解析函数本来就这样处理。
+    try:
+        local_tools = values.get("local_tools")
+        if isinstance(local_tools, dict) and local_tools:
+            parse_local_tools(local_tools)
+        session = values.get("session")
+        if isinstance(session, dict) and session:
+            parse_session(session)
+        if isinstance(api, dict) and api.get("public_base_url"):
+            parse_api({"public_base_url": api["public_base_url"]})
+        llm = values.get("llm")
+        if isinstance(llm, dict) and llm.get("max_tool_result_chars") not in (None, ""):
+            cap = llm["max_tool_result_chars"]
+            if isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0:
+                raise UiError(_m(
+                    f"llm.max_tool_result_chars 应该是正整数，收到的是 {cap!r}",
+                    f"llm.max_tool_result_chars must be a positive integer, got {cap!r}",
+                ))
+    except ConfigError as e:
+        raise UiError(str(e)) from e
 
     log = values.get("logging")
     if isinstance(log, dict) and log.get("level"):
@@ -1282,7 +1313,7 @@ def _build_preview_engine(cfg: Any) -> Any:
     from botkit.llm import create_backend
 
     hooks = load_hooks(cfg.hooks_file, env_values=cfg.env_values)
-    mcp = McpToolClient(cfg.mcp.servers)
+    mcp = McpToolClient(cfg.mcp.servers, local_tools=build_local_tools(cfg))
     backend = create_backend(cfg.llm)
     return BotEngine(cfg, mcp, backend, hooks=hooks)
 
@@ -1383,6 +1414,7 @@ async def preview_chat(
                 frame, on_tool_call=on_tool_call, source="preview"
             )
             reply = result.text
+            preview_artifacts = register_preview_artifacts(name, result.artifacts)
             # 身份不符 pattern：pipeline 会返回 identity_invalid 文案而不抛异常。
             # 预览里把它翻成可操作的提示（和之前 engine.chat 抛 IdentityRejected 时一致）。
             if result.kind == KIND_IDENTITY_INVALID:
@@ -1433,12 +1465,15 @@ async def preview_chat(
     new_history.append({"role": "user", "content": message})
     new_history.append({"role": "assistant", "content": reply})
 
-    return {
+    out: dict[str, Any] = {
         "reply": reply,
         "tool_calls": trace,
         "identity_used": used_identity,
         "history": new_history,
     }
+    if preview_artifacts:
+        out["artifacts"] = preview_artifacts
+    return out
 
 
 async def preview_chat_stream(
@@ -1542,9 +1577,14 @@ async def preview_chat_stream(
         parts: list[str] = []
         pending_tools = 0  # trace 里已 yield 到哪
         errored = False
+        found_artifacts: list[dict[str, Any]] = []
+
+        async def on_artifacts(items: list[dict[str, Any]]) -> None:
+            found_artifacts.extend(items)
+
         try:
             async for kind, piece in pipeline.handle_stream(
-                frame, on_tool_call=on_tool_call
+                frame, on_tool_call=on_tool_call, on_artifacts=on_artifacts
             ):
                 # 工具调用是在进 LLM 的过程中发生的，trace 有新项就先吐出去
                 while pending_tools < len(trace):
@@ -1580,6 +1620,10 @@ async def preview_chat_stream(
             while pending_tools < len(trace):
                 yield "tool", trace[pending_tools]
                 pending_tools += 1
+            # 本轮产出物：发预览专用的临时下载 token（清空/关闭页面即失效）
+            shown = register_preview_artifacts(name, found_artifacts)
+            if shown:
+                yield "artifacts", shown
         except Exception as e:
             logger.exception("流式预览 %s 时出错", name)
             errored = True
@@ -1597,6 +1641,147 @@ async def preview_chat_stream(
         new_history.append({"role": "assistant", "content": reply})
 
     yield "done", {"identity_used": used_identity, "history": new_history}
+
+
+# --------------------------------------------------------------------------
+# 预览窗口的文件上传
+#
+# 上传的文件存进「预览身份」对应会话的工作目录（和这个身份在预览里对话时用的是同一个
+# 目录），下一轮对话时出现在产出物清单里，模型用 read_text_file 读。真正的存储、
+# 校验、限额都在 LocalToolbox.save_uploads，这里只负责找到 Agent 配置和会话目录。
+# --------------------------------------------------------------------------
+
+
+def _preview_upload_context(root: Path | str, name: str, identity: str | None):
+    """加载 Agent 配置，返回 (配置, 预览身份, 本地工具表, 会话标识)；条件不满足抛 UiError。"""
+    from botkit.engine import identity_matches
+    from botkit.session import build_session_key
+
+    bot_dir = bot_dir_for(root, name)
+    with isolated_env():
+        try:
+            cfg = load_bot_config(bot_dir)
+        except ConfigError as e:
+            raise UiError(_m(
+                "配置还没通过校验，没法上传。先把下面的问题解决：\n\n" + str(e),
+                "Config hasn't passed validation, can't upload. Fix the problems below first:\n\n" + str(e),
+            )) from e
+    used_identity = identity or _sample_identity(cfg)
+    if not identity_matches(used_identity, cfg.identity.pattern):
+        raise UiError(_m(
+            f"预览用的身份 {used_identity!r} 不符合 identity.pattern。"
+            "去「身份与安全」页调整校验规则，或改用别的身份预览。",
+            f"The preview identity {used_identity!r} doesn't match identity.pattern. "
+            "Adjust the validation rule on the \"Identity & Security\" tab, or preview with a different identity.",
+        ))
+    toolbox = build_local_tools(cfg)
+    if not toolbox:
+        raise UiError(_m(
+            "这个 Agent 还没有启用本地工具，不能接收文件。先到「工具」页勾选至少一个本地工具并保存。",
+            "This Agent has no local tools enabled, so it can't receive files. Check at least one "
+            "local tool on the \"Tools\" tab and save first.",
+        ))
+    # 和预览对话用同一个会话标识（单聊帧），文件才会出现在后续对话的清单里
+    frame = {
+        "body": {"from": {"userid": used_identity}, "chattype": "single", "text": {"content": ""}}
+    }
+    return cfg, used_identity, toolbox, build_session_key(frame, cfg.session.scope)
+
+
+def preview_upload_limits(root: Path | str, name: str) -> dict[str, int]:
+    """上传限额，路由读请求体时用来边读边限，超了立刻停。"""
+    cfg, _, _, _ = _preview_upload_context(root, name, None)
+    lt = cfg.local_tools
+    return {
+        "max_files": lt.max_upload_files,
+        "max_file_bytes": lt.max_file_bytes,
+        "max_total_bytes": lt.max_upload_total_bytes,
+    }
+
+
+async def preview_upload(
+    root: Path | str,
+    name: str,
+    files: list[tuple[str, bytes]],
+    identity: str | None = None,
+) -> dict[str, Any]:
+    """把预览里上传的文件存进会话目录。整批通过才存，失败抛 UiError（消息可直接显示）。"""
+    _, used_identity, toolbox, session_key = _preview_upload_context(root, name, identity)
+    try:
+        saved = await asyncio.to_thread(toolbox.save_uploads, session_key, files)
+    except LocalToolError as e:
+        raise UiError(str(e)) from None
+    return {"files": saved, "identity_used": used_identity}
+
+
+# --------------------------------------------------------------------------
+# 预览窗口的产出物下载
+#
+# 预览里没有签名链接，也不看有效期：每个产出物发一个随机的临时 token，只存在
+# 这个进程的内存里。「清空」「关闭页面」「重启配置页」任何一个发生，token 就没了。
+# 下载走配置页自己的接口（本机、带会话 token），前端用 fetch 取回再保存。
+# --------------------------------------------------------------------------
+
+_PREVIEW_FILES: dict[str, dict[str, Any]] = {}
+_PREVIEW_MAX_TOKENS = 200
+# 预览下载的单文件上限，和本地工具的默认单文件上限一致
+_PREVIEW_MAX_BYTES = 1024 * 1024
+
+
+def register_preview_artifacts(
+    bot: str, artifacts: list[dict[str, Any]] | None
+) -> list[dict[str, Any]]:
+    """给本轮产出物发临时 token，返回给前端的条目（不含磁盘路径）。"""
+    out: list[dict[str, Any]] = []
+    for a in artifacts or []:
+        token = secrets.token_urlsafe(16)
+        _PREVIEW_FILES[token] = {
+            "bot": bot,
+            "abs": a["abs"],
+            "root": a["root"],
+            "name": a["name"],
+        }
+        out.append({
+            "token": token,
+            "name": a["name"],
+            "path": a["path"],
+            "size": a["size"],
+            "description": a.get("description", ""),
+        })
+    # 内存里不无限攒：超出上限就丢最早发的
+    while len(_PREVIEW_FILES) > _PREVIEW_MAX_TOKENS:
+        _PREVIEW_FILES.pop(next(iter(_PREVIEW_FILES)))
+    return out
+
+
+def revoke_preview_artifacts(bot: str) -> int:
+    """让这个 Agent 预览里发出去的下载 token 全部失效（清空预览、关闭页面时调用）。"""
+    stale = [t for t, v in _PREVIEW_FILES.items() if v["bot"] == bot]
+    for t in stale:
+        del _PREVIEW_FILES[t]
+    return len(stale)
+
+
+def read_preview_artifact(bot: str, token: str) -> tuple[bytes, str]:
+    """按 token 取预览产出物的内容和文件名。token 不对、已失效、文件没了都给同一个提示。"""
+    gone = UiError(_m(
+        "这个下载已经失效（预览被清空或页面重开过），请重新生成",
+        "This download is no longer valid (the preview was cleared or the page reopened); please generate it again",
+    ))
+    entry = _PREVIEW_FILES.get(token)
+    if entry is None or entry["bot"] != bot:
+        raise gone
+    try:
+        root = Path(entry["root"]).resolve()
+        path = Path(entry["abs"]).resolve()
+        # 文件在发 token 之后可能被换成指向别处的软链接，取之前再核对一次
+        if not path.is_relative_to(root) or not path.is_file():
+            raise gone
+        if path.stat().st_size > _PREVIEW_MAX_BYTES:
+            raise gone
+        return path.read_bytes(), entry["name"]
+    except OSError:
+        raise gone from None
 
 
 # --------------------------------------------------------------------------
@@ -1871,6 +2056,20 @@ def form_options() -> dict[str, Any]:
                 "note": "同一个人在所有会话里共享上下文",
             },
         ],
+        "session_modes": [
+            {
+                "value": "group",
+                "label": "群机器人",
+                "note": "只记最近几轮文字，半小时不说话就忘。适合群里随问随答",
+            },
+            {
+                "value": "chat",
+                "label": "个人对话（类似 ChatGPT）",
+                "note": "上下文按 token 预算管理，早期内容压成摘要，工具调用也记住，七天不说话才忘",
+            },
+        ],
+        # 切换模式时页面把这几项填成对应的默认值
+        "session_presets": {mode: dict(p) for mode, p in SESSION_PRESETS.items()},
         "identity_sources": [
             {
                 "value": "wecom_userid",
@@ -1914,6 +2113,7 @@ def form_options() -> dict[str, Any]:
         ],
         "valid": {
             "llm_clients": list(VALID_LLM_CLIENTS),
+            "local_tools": list(VALID_LOCAL_TOOLS),
             "session_scopes": list(VALID_SESSION_SCOPES),
             "identity_sources": list(VALID_IDENTITY_SOURCES),
             "log_levels": list(VALID_LOG_LEVELS),

@@ -73,6 +73,7 @@ CASES = [
     ("/", "<!DOCTYPE html>"),
     ("/static/app.js", "function"),
     ("/static/i18n.js", "const I18N"),
+    ("/static/markdown.js", "function renderMarkdown"),
     ("/static/style.css", "{"),
 ]
 
@@ -189,7 +190,7 @@ def smoke(wheel: Path) -> int:
         from_site = "site-packages" in Path(str(info["botkit_file"])).parts
         result.check("botkit 来自 site-packages，不是源码目录", from_site, str(info["botkit_file"]))
         result.check("5 个模板文件已随 wheel 安装", info["templates"] == EXPECTED_TEMPLATES, str(info["templates"]))
-        result.check("UI 静态文件已随 wheel 安装", len(info["static"]) == 4, str(info["static"]))
+        result.check("UI 静态文件已随 wheel 安装", len(info["static"]) == 5, str(info["static"]))
 
         # 2. 命令行入口
         entry = run([str(botkit_cmd), "--help"], work, env)

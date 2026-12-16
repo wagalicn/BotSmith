@@ -54,6 +54,8 @@ PROJECT_ROOT = web.AppKey("project_root", Path)
 # 前端所有 /api 请求用这个头带回来。外部网页受同源策略限制读不到首页，拿不到它。
 UI_TOKEN = web.AppKey("ui_token", str)
 TOKEN_HEADER = "X-Botkit-Token"
+# 预览上传路由名：守卫中间件只对它放行 multipart/form-data
+UPLOAD_ROUTE_NAME = "botkit-preview-upload"
 TOKEN_PLACEHOLDER = "__BOTKIT_TOKEN__"
 
 LOOPBACK_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -171,7 +173,13 @@ async def request_guard_middleware(
             return _fail(_m("跨站请求被拒绝", "Cross-site request rejected"), status=403)
 
     if request.method in _UNSAFE_METHODS and request.body_exists:
-        if request.content_type != "application/json":
+        # 只有预览上传这一个路由允许 multipart（要传文件）。它仍然要过上面的 Origin /
+        # Sec-Fetch-Site 检查和下面的会话 token 头，跨站网页发不出带自定义头的请求。
+        is_upload = (
+            getattr(request.match_info.route, "name", None) == UPLOAD_ROUTE_NAME
+            and request.content_type == "multipart/form-data"
+        )
+        if request.content_type != "application/json" and not is_upload:
             return _fail(_m(
                 "请求体必须是 application/json",
                 "Request body must be application/json",
@@ -303,6 +311,100 @@ async def api_preview(request: web.Request) -> web.Response:
     return web.json_response(result)
 
 
+async def api_preview_artifact(request: web.Request) -> web.Response:
+    """GET：下载预览里产出的文件。token 只在预览期间有效，清空或关闭页面后失效。"""
+    from urllib.parse import quote
+
+    name = request.match_info["name"]
+    data, filename = service.read_preview_artifact(name, request.match_info["token"])
+    fallback = filename.encode("ascii", "replace").decode("ascii").replace('"', "").replace("?", "_")
+    return web.Response(
+        body=data,
+        headers={
+            "Content-Type": "application/octet-stream",
+            "Content-Disposition": (
+                f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(filename, safe='')}"
+            ),
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+async def api_preview_upload(request: web.Request) -> web.Response:
+    """
+    POST multipart/form-data：预览里上传文件，字段 files（可多个），可选字段 identity。
+    identity 必须排在文件前面（流式读取，读到文件时要已经知道存到哪个会话）。
+
+    边读边限：个数、单文件、合计任何一项超了就不再保存数据；为了让浏览器能收到
+    错误说明，会把剩下的内容读掉丢弃，但读到合计上限的两倍就直接断开。
+    """
+    name = request.match_info["name"]
+    if request.content_type != "multipart/form-data":
+        raise UiError(_m(
+            "上传文件要用 multipart/form-data 提交",
+            "Files must be submitted as multipart/form-data",
+        ))
+    limits = service.preview_upload_limits(_root(request), name)
+    max_files = limits["max_files"]
+    max_file = limits["max_file_bytes"]
+    max_total = limits["max_total_bytes"]
+
+    reader = await request.multipart()
+    identity: str | None = None
+    files: list[tuple[str, bytes]] = []
+    total = 0
+    problem: str | None = None
+
+    async for part in reader:
+        if part.name == "identity" and not part.filename:
+            identity = ((await part.text()).strip()[:256]) or None
+            continue
+        if part.name != "files" or not part.filename:
+            continue
+        if problem is None and len(files) >= max_files:
+            problem = _m(
+                f"一次最多上传 {max_files} 个文件", f"At most {max_files} files per upload"
+            )
+        buf = bytearray()
+        while True:
+            chunk = await part.read_chunk(64 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_total * 2:
+                raise UiError(_m(
+                    "上传的内容太大，已中止", "The upload is too large and was aborted"
+                ))
+            if problem is not None:
+                continue  # 已经出错：只读掉丢弃，不再累积
+            buf += chunk
+            if len(buf) > max_file:
+                problem = _m(
+                    f"{part.filename} 超过单文件上限 {max_file} 字节",
+                    f"{part.filename} exceeds the per-file limit of {max_file} bytes",
+                )
+                buf = bytearray()
+        if problem is None:
+            files.append((part.filename, bytes(buf)))
+            if total > max_total:
+                problem = _m(
+                    f"这次上传合计超过一次上传的合计上限 {max_total} 字节",
+                    f"This upload exceeds the per-upload total limit of {max_total} bytes",
+                )
+
+    if problem is not None:
+        raise UiError(problem)
+    result = await service.preview_upload(_root(request), name, files, identity=identity)
+    return web.json_response(result)
+
+
+async def api_preview_reset(request: web.Request) -> web.Response:
+    """POST：清空预览时调用，让这个 Agent 预览里发出去的下载 token 全部失效。"""
+    name = request.match_info["name"]
+    return web.json_response({"revoked": service.revoke_preview_artifacts(name)})
+
+
 def _sse_event(data: Any, event: str | None = None) -> bytes:
     """拼一条 SSE 帧，data 用 JSON 编码（避免文本里的换行破坏协议）。"""
     import json
@@ -316,6 +418,7 @@ async def api_preview_stream(request: web.Request) -> web.StreamResponse:
     预览对话的 SSE 流式版（打字机）。事件：
       data: {"delta": "..."}                     文本增量
       event: tool  / data: {tool,args,result,...} 一次工具调用
+      event: artifacts / data: {artifacts:[{token,name,size,description}]} 本轮产出物
       event: done  / data: {identity_used,history} 收尾
       event: error / data: {message}              进 LLM 后的错误
 
@@ -360,6 +463,8 @@ async def api_preview_stream(request: web.Request) -> web.StreamResponse:
             await resp.write(_sse_event({"delta": data}))
         elif kind == "tool":
             await resp.write(_sse_event(data, event="tool"))
+        elif kind == "artifacts":
+            await resp.write(_sse_event({"artifacts": data}, event="artifacts"))
         elif kind == "error":
             await resp.write(_sse_event({"message": data}, event="error"))
         elif kind == "done":
@@ -471,6 +576,11 @@ def create_app(
     app.router.add_post("/api/bots/{name}/probe/wecom", api_probe_wecom)
     app.router.add_post("/api/bots/{name}/preview", api_preview)
     app.router.add_post("/api/bots/{name}/preview/stream", api_preview_stream)
+    app.router.add_post("/api/bots/{name}/preview/reset", api_preview_reset)
+    app.router.add_post(
+        "/api/bots/{name}/preview/upload", api_preview_upload, name=UPLOAD_ROUTE_NAME
+    )
+    app.router.add_get("/api/bots/{name}/preview/artifact/{token}", api_preview_artifact)
     app.router.add_get("/api/bots/{name}/usage", api_usage)
     app.router.add_post("/api/prompt/check", api_check_prompt)
     app.router.add_get("/api/skills", api_list_skills)

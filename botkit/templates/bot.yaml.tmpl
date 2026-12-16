@@ -89,6 +89,35 @@ mcp:
     #   allow_tools: [get_customer]
 
 # ---------------------------------------------------------------------------
+# 本地工具（可选，默认不启用）
+#
+# 框架自带、在进程内执行的工具，不需要另起 MCP 服务。要用就取消下面的注释。
+#
+# enabled        要启用的工具：write_text_file / read_text_file / list_files
+#                用来生成 Markdown / HTML 报告、CSV 等文本文件；
+#                还有 write_docx / read_docx / edit_docx / write_xlsx / read_xlsx / edit_xlsx
+#                （Word、Excel），要先装依赖：pip install 'botsmith[office]'。
+#                Word 里画流程图：再加 render_mermaid，并先运行 python -m botkit setup-mermaid
+# workdir        文件只能读写这个目录（Agent 目录下的相对路径），产出不要提交 git
+# max_file_bytes 单个文件读、写、上传的字节上限，默认 5MB
+# max_upload_files / max_upload_total_bytes 用户一次最多上传几个文件、合计多大（默认 5 个、20MB）
+# max_workspace_bytes 每个会话目录里文件总量的上限，默认 50MB
+# session_isolation 默认 true：每个会话一个子目录，只能看到自己会话的文件；
+#                false 则所有会话共用 workdir
+# retention_days 产出物保留天数，默认 7，到期自动清理，也是下载链接的有效期。
+#                要给用户下载链接，还要在 api 段配 public_base_url（对外根地址）
+# ---------------------------------------------------------------------------
+# local_tools:
+#   enabled: [write_text_file, read_text_file, list_files]
+#   workdir: files
+#   max_file_bytes: 5242880
+#   session_isolation: true
+#   retention_days: 7
+#   max_upload_files: 5
+#   max_upload_total_bytes: 20971520
+#   max_workspace_bytes: 52428800
+
+# ---------------------------------------------------------------------------
 # 身份（可选整段省略）
 #
 # source   wecom_userid = 直接用企微消息里的 from.userid（默认）
@@ -127,6 +156,13 @@ identity:
 #                里面是用户的对话内容，已被 .gitignore 排除，别提交。
 # retention_days 落盘的历史记录保留多少天，超过的自动清掉。0 = 永久保留。
 #                不能比 ttl_seconds 折算的天数短。
+#
+# 想要像 ChatGPT 那样的个人长对话，取消下面 mode 等几行的注释（mode: chat 时，
+# 没写的 max_turns / ttl_seconds 等会默认成 100 轮、7 天）：
+# mode              group = 群机器人（默认）；chat = 个人对话
+# context_tokens    每轮带给模型的历史最多约多少 token（估算），0 = 只按轮数
+# keep_tool_history 工具调用和结果也记进历史
+# summarize         超出预算时把早期对话压成摘要（会多调一次模型）
 # ---------------------------------------------------------------------------
 session:
   scope: group_user
@@ -134,6 +170,10 @@ session:
   ttl_seconds: 1800
   persist: true
   retention_days: 30
+  # mode: chat
+  # context_tokens: 24000
+  # keep_tool_history: true
+  # summarize: true
 
 # ---------------------------------------------------------------------------
 # 文案（可选，逐条覆盖，没写的用框架默认值）

@@ -26,6 +26,13 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Word / Excel 本地工具（write_docx、read_docx、write_xlsx、read_xlsx）要用的库。
+# 范围要和 requirements.txt 保持一致。defusedxml 让 openpyxl 用安全的方式解析 XML。
+office = [
+    "python-docx>=1.1,<2",
+    "openpyxl>=3.1,<4",
+    "defusedxml>=0.7,<1",
+]
 # 跑测试需要的依赖（部署时不需要）。
 test = [
     "pytest>=9.1,<10",

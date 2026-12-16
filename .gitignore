@@ -37,5 +37,8 @@ bots/*
 # 它的 usage/ 仍被排除。
 usage/
 **/usage/*.jsonl
+
+# 本地工具的默认工作目录（Agent 生成的文件，可能含业务数据）
+**/files/
 demandDoc/
 .vscode

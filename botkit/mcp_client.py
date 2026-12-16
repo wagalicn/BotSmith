@@ -39,6 +39,9 @@ logger = logging.getLogger("botkit.mcp")
 
 # 建连和读取超时。读超时给得长，因为 MCP 服务端会把响应流挂住一段时间。
 # 数值与 MCP SDK 自己的默认值一致。
+# 路由表里标记「进程内本地工具」的伪服务端名
+LOCAL_SERVER = "<local>"  # 带尖括号，不会和配置里的服务端名冲突
+
 CONNECT_TIMEOUT = 30.0
 READ_TIMEOUT = 300.0
 
@@ -84,10 +87,16 @@ class McpSession:
         servers: list[McpServerConfig],
         identity: str | None = None,
         connector: Any = None,
+        local_tools: dict[str, Any] | None = None,
+        session_key: str | None = None,
     ):
         self._servers = {s.name: s for s in servers}
         self._identity = identity
+        # 会话标识只给本地工具用（决定它们读写哪个会话的目录），不会发给 MCP 服务端
+        self._session_key = session_key
         self._connector = connector or default_connector
+        # 进程内本地工具（botkit.local_tools.LocalTool）。同名时本地工具优先于 MCP 工具。
+        self._local_tools = local_tools or {}
         self._stack: AsyncExitStack | None = None
         self._clients: dict[str, Client] = {}
         # 工具名 -> 服务端名。list_tools_openai 之后才有内容
@@ -171,6 +180,11 @@ class McpSession:
         result: list[dict[str, Any]] = []
         self._routes = {}
         failures: list[str] = []
+
+        # 本地工具先登记：和远端工具重名时保留本地的（见下面的重名处理）
+        for tool_name, local in self._local_tools.items():
+            self._routes[tool_name] = LOCAL_SERVER
+            result.append(local.to_openai())
 
         for name, server in self._servers.items():
             try:
@@ -258,6 +272,9 @@ class McpSession:
             self._identity,
         )
 
+        if server_name == LOCAL_SERVER:
+            return await self._call_local(tool_name, arguments)
+
         try:
             client = await self._client_for(server_name)
             resp = await client.call_tool(tool_name, arguments)
@@ -275,10 +292,33 @@ class McpSession:
         return text
 
 
+    async def _call_local(self, tool_name: str, arguments: dict[str, Any]) -> str:
+        """执行进程内本地工具。失败同样返回文本给 LLM，不抛异常。"""
+        # 局部导入：local_tools 依赖 config，避免模块加载时互相引用
+        from botkit.local_tools import LocalToolError
+
+        logger.info("调用本地工具 %s，参数=%s", tool_name, _safe_json(arguments))
+        try:
+            text = await self._local_tools[tool_name].handler(arguments, self._session_key)
+        except LocalToolError as e:
+            logger.warning("本地工具 %s 拒绝了调用：%s", tool_name, e)
+            return f"工具调用失败：{e}"
+        except Exception as e:
+            logger.exception("本地工具 %s 执行出错", tool_name)
+            return f"工具调用失败：{describe_exception(e)}"
+        logger.info("本地工具 %s 返回 %d 字", tool_name, len(text))
+        return text
+
+
 class McpToolClient:
     """按配置创建 MCP session 的工厂"""
 
-    def __init__(self, servers: list[McpServerConfig], connector: Any = None):
+    def __init__(
+        self,
+        servers: list[McpServerConfig],
+        connector: Any = None,
+        local_tools: dict[str, Any] | None = None,
+    ):
         """
         connector 只在测试里传：默认走 Streamable HTTP，
         测试传一个用 in-memory transport 的实现，就不需要真的起 HTTP 服务。
@@ -287,10 +327,37 @@ class McpToolClient:
         """
         self.servers = servers
         self._connector = connector
+        self._local_tools = local_tools or {}
 
-    def session(self, identity: str | None = None) -> McpSession:
-        """开一个一轮对话用的 session。identity 会作为身份头发给各服务端"""
-        return McpSession(self.servers, identity=identity, connector=self._connector)
+    def session(
+        self, identity: str | None = None, session_key: str | None = None
+    ) -> McpSession:
+        """
+        开一个一轮对话用的 session。identity 会作为身份头发给各服务端；
+        session_key 只给本地工具用，决定它们读写哪个会话的文件。
+        """
+        return McpSession(
+            self.servers,
+            identity=identity,
+            connector=self._connector,
+            local_tools=self._local_tools,
+            session_key=session_key,
+        )
+
+    @property
+    def local_toolbox(self) -> Any:
+        """本地工具表（LocalToolbox）。没启用本地工具时是空表，不是 None。"""
+        return self._local_tools
+
+    def local_artifacts_since(self, session_key: str | None, since: float) -> list[dict[str, Any]]:
+        """本会话在 since 之后新写或改过的产出物（没有本地工具时为空）。"""
+        fn = getattr(self._local_tools, "artifacts_since", None)
+        return fn(session_key, since) if callable(fn) else []
+
+    def local_manifest(self, session_key: str | None) -> str:
+        """本会话的产出物清单（没有本地工具或没有产出物时为空串），每轮拼进上下文。"""
+        manifest = getattr(self._local_tools, "manifest", None)
+        return manifest(session_key) if callable(manifest) else ""
 
 
 # --------------------------------------------------------------------------

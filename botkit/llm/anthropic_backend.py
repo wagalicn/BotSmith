@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import Any, AsyncIterator
 from urllib.parse import urlparse
 
@@ -333,10 +334,45 @@ def _convert_messages(
             continue
 
         # 其余按 user 处理
-        if content:
+        if isinstance(content, list):
+            # OpenAI 的多模态数组（文字 + 图片）：转成 Messages API 的 text / image 块
+            blocks = _convert_user_parts(content)
+            if blocks:
+                push("user", blocks)
+        elif content:
             push("user", str(content))
 
     return "\n\n".join(system_parts), out
+
+
+_DATA_URL = re.compile(r"^data:(image/(?:png|jpeg|gif|webp));base64,([A-Za-z0-9+/=]+)$")
+
+
+def _convert_user_parts(parts: list[Any]) -> list[dict[str, Any]]:
+    """
+    OpenAI 形状的用户多模态内容 -> Messages API 块。
+    只认 base64 的 data URL 图片（框架自己拼的就是这种）；别的图片形式转成一句说明，
+    不让 Messages API 去拉外部地址。
+    """
+    blocks: list[dict[str, Any]] = []
+    for part in parts:
+        if not isinstance(part, dict):
+            continue
+        if part.get("type") == "text":
+            text = part.get("text")
+            if text:
+                blocks.append(_text_block(text))
+        elif part.get("type") == "image_url":
+            url = ((part.get("image_url") or {}).get("url")) or ""
+            m = _DATA_URL.match(url)
+            if m:
+                blocks.append({
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": m.group(1), "data": m.group(2)},
+                })
+            else:
+                blocks.append(_text_block("（有一张图片无法转发给模型）"))
+    return blocks
 
 
 def _text_block(text: Any) -> dict[str, Any]:
