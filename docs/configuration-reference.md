@@ -563,6 +563,14 @@ When on, for **image** and **mixed text-and-image** messages users send in WeCom
   to ask about its details again the user has to resend it. This avoids re-sending several MB of images every turn.
 - When off: an image alone gets the reply "can't read images yet"; a mixed message gets its text answered, and the model is told an image was attached but can't be seen.
 
+**Quoted messages**: when a user quotes (replies to) a WeCom message and asks something, the quoted content is handled together:
+
+- The quoted **image**, and images inside a quoted mixed message, go to the model like images the user sends (same `vision` switch, download expiry and 4-image cap).
+- A quoted **file** is saved into the session directory (same entry as user uploads) and the model is told its name and path, so it can read it directly; local tools must be enabled.
+- Quoted **text** and **voice transcripts** go in front of the user's words as a "the user quoted …" note, at most 3000 characters each, and are kept in the session history.
+- Other types such as video can't be read; the model is only told that type was quoted.
+- If the quoted image or file can't be downloaded (WeCom download addresses expire within minutes, so quoting an old message can hit this), the user's question is still answered and the model is told it wasn't fetched.
+
 **Files** users send in WeCom don't need this; see "User uploads" under local_tools.
 
 ### max_tool_result_chars
