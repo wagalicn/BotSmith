@@ -21,6 +21,7 @@ import logging
 import re
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from typing import Any, AsyncIterator
 from urllib.parse import unquote, urlparse
 
@@ -31,6 +32,8 @@ logger = logging.getLogger("botkit.wecom_media")
 DOWNLOAD_TIMEOUT_SECONDS = 60
 # 一条图文混排消息最多处理几张图，多出来的忽略并告诉用户
 MAX_IMAGES_PER_MESSAGE = 4
+# 引用的文字最多带多少字符给模型
+MAX_QUOTE_TEXT_CHARS = 3000
 # 只有图片、没有文字时，交给模型的那句话
 IMAGE_ONLY_TEXT = "（用户发来了图片，没有附文字。请看图并回应。）"
 
@@ -228,6 +231,123 @@ async def collect_images(
     return images, saved, notes
 
 
+@dataclass
+class ParsedMessage:
+    """一条企微消息里取出来的内容：用户自己写的文字、要看的图片、引用带来的东西。"""
+
+    texts: list[str] = field(default_factory=list)
+    items: list[tuple[str, str]] = field(default_factory=list)  # 图片 (url, aeskey)，引用的排在前面
+    quote_files: list[tuple[str, str]] = field(default_factory=list)  # 引用的文件 (url, aeskey)
+    quote_notes: list[str] = field(default_factory=list)  # 给模型看的说明（引用的文字、不支持的类型等）
+
+
+def _clip(text: str) -> str:
+    text = text.strip()
+    return text if len(text) <= MAX_QUOTE_TEXT_CHARS else text[:MAX_QUOTE_TEXT_CHARS] + "……（引用内容过长，已截断）"
+
+
+def _walk_quote(quote: dict[str, Any], out: ParsedMessage) -> None:
+    """
+    解析 body.quote（用户引用的那条消息）。
+
+    结构和消息本身一样：{"msgtype": "image", "image": {url, aeskey}}，
+    文字是 text.content，语音是 voice.content（企微已转成文字），图文混排是 mixed.msg_item，
+    文件是 file.{url, aeskey}。视频等其他类型取不到内容，只给模型一句说明。
+    """
+    kind = quote.get("msgtype")
+    if kind == "text":
+        content = _clip(str((quote.get("text") or {}).get("content") or ""))
+        if content:
+            out.quote_notes.append(f"（用户引用了一条消息：{content}）")
+    elif kind == "voice":
+        content = _clip(str((quote.get("voice") or {}).get("content") or ""))
+        out.quote_notes.append(
+            f"（用户引用了一条语音，转写内容：{content}）" if content else "（用户引用了一条语音，没有转写文字）"
+        )
+    elif kind == "image":
+        url, aeskey = _media(quote, "image")
+        if url:
+            out.items.append((url, aeskey))
+            out.quote_notes.append("（用户引用了一张图片）")
+    elif kind == "file":
+        url, aeskey = _media(quote, "file")
+        if url:
+            out.quote_files.append((url, aeskey))
+    elif kind == "mixed":
+        parts: list[str] = []
+        for item in ((quote.get("mixed") or {}).get("msg_item") or []):
+            if not isinstance(item, dict):
+                continue
+            if item.get("msgtype") == "text":
+                content = ((item.get("text") or {}).get("content") or "").strip()
+                if content:
+                    parts.append(content)
+            elif item.get("msgtype") == "image":
+                url, aeskey = _media(item, "image")
+                if url:
+                    out.items.append((url, aeskey))
+        n_img = sum(1 for it in ((quote.get("mixed") or {}).get("msg_item") or [])
+                    if isinstance(it, dict) and it.get("msgtype") == "image")
+        note = "（用户引用了一条图文消息"
+        if parts:
+            note += f"，文字：{_clip(chr(10).join(parts))}"
+        if n_img:
+            note += f"，含 {n_img} 张图片"
+        out.quote_notes.append(note + "）")
+    elif kind:
+        out.quote_notes.append(f"（用户引用了一条「{kind}」类型的消息，这种类型的内容读取不到）")
+
+
+def parse_message(body: dict[str, Any]) -> ParsedMessage:
+    """取出一条文字 / 图片 / 图文混排消息里的文字、图片，以及它引用的内容。"""
+    out = ParsedMessage()
+    quote = body.get("quote")
+    if isinstance(quote, dict):
+        _walk_quote(quote, out)
+
+    msgtype = body.get("msgtype")
+    if msgtype == "text":
+        content = ((body.get("text") or {}).get("content") or "").strip()
+        if content:
+            out.texts.append(content)
+    elif msgtype == "image":
+        out.items.append(_media(body, "image"))
+    elif msgtype == "mixed":
+        for item in ((body.get("mixed") or {}).get("msg_item") or []):
+            if not isinstance(item, dict):
+                continue
+            if item.get("msgtype") == "text":
+                content = ((item.get("text") or {}).get("content") or "").strip()
+                if content:
+                    out.texts.append(content)
+            elif item.get("msgtype") == "image":
+                out.items.append(_media(item, "image"))
+    return out
+
+
+async def _save_quoted_file(
+    pipeline: Any, session_key: str, url: str, aeskey: str, download: Downloader
+) -> str:
+    """把引用的文件存进会话目录，返回一句给模型看的说明（成功和失败都说清楚）。"""
+    toolbox = _toolbox(pipeline)
+    if not toolbox:
+        return "（用户引用了一个文件，但这个 Agent 没有启用本地工具，不能接收文件）"
+    try:
+        data, filename = await download(url, aeskey, pipeline.config.local_tools.max_file_bytes)
+    except MediaError as e:
+        logger.warning("接收引用的企微文件失败：%s", e)
+        return f"（用户引用了一个文件，但没取到：{e}）"
+    if not filename:
+        return "（用户引用了一个文件，但取不到文件名，没法判断文件类型）"
+    try:
+        saved = await asyncio.to_thread(toolbox.save_uploads, session_key, [(filename, data)])
+    except LocalToolError as e:
+        return f"（用户引用了文件 {filename}，但没有收下：{e}）"
+    f = saved[0]
+    logger.info("已接收引用的企微文件 %s 到会话 %s", f["path"], session_key)
+    return f"（用户引用了文件 {f['name']}，已存为 {f['path']}，可以直接读取）"
+
+
 async def handle_image_message(
     pipeline: Any,
     frame: dict[str, Any],
@@ -239,41 +359,42 @@ async def handle_image_message(
     返回 pipeline 的 Reply，或者一段直接回复给用户的话（str）。
     """
     body = frame.get("body") or {}
-    msgtype = body.get("msgtype")
-    texts: list[str] = []
-    items: list[tuple[str, str]] = []
-    if msgtype == "image":
-        items.append(_media(body, "image"))
-    else:  # mixed
-        for item in ((body.get("mixed") or {}).get("msg_item") or []):
-            if not isinstance(item, dict):
-                continue
-            if item.get("msgtype") == "text":
-                content = ((item.get("text") or {}).get("content") or "").strip()
-                if content:
-                    texts.append(content)
-            elif item.get("msgtype") == "image":
-                items.append(_media(item, "image"))
+    parsed = parse_message(body)
 
     auth = await pipeline.authorize(frame)
     if isinstance(auth, str):
         return auth
     _, session_key = auth
 
-    text = "\n".join(texts)
+    # 引用的文件：先存进会话目录，模型在清单里就能看到，也能直接读
+    quote_notes = list(parsed.quote_notes)
+    for url, aeskey in parsed.quote_files:
+        quote_notes.append(await _save_quoted_file(pipeline, session_key, url, aeskey, download))
+
+    items = parsed.items
+    text = "\n".join(parsed.texts)
+    if quote_notes:
+        # 引用的内容是用户消息的一部分，放在用户自己写的话前面，说明是引用来的
+        text = "\n".join([*quote_notes, text]) if text else "\n".join(quote_notes)
     if items and not pipeline.config.llm.vision:
         if not text:
             return TEXT_NO_VISION
         # 有文字就照常回答文字部分，并告诉模型用户附了图但看不到
-        text = f"{text}\n\n（用户还附了 {len(items)} 张图片，但当前模型不支持识图，看不到图片内容）"
+        text = f"{text}\n\n（消息里还带了 {len(items)} 张图片，但当前模型不支持识图，看不到图片内容）"
         items = []
 
     images, saved, notes = await collect_images(pipeline, frame, session_key, items, download)
     if items and not images:
-        return "\n".join(notes) or "图片没有取到，请重新发一次。"
+        failure = "\n".join(notes) or "图片没有取到，请重新发一次。"
+        if not parsed.texts:
+            return failure  # 只发了图，没图可看，也没别的可答
+        # 用户还写了话（比如引用图片再提问）：照常回答，并让模型知道图没取到，免得它瞎猜图里有什么
+        text = f"{text}\n\n（图片没能取到，你看不到：{failure}）"
+        notes = []
 
-    # 交给 pipeline：用一个只带文字的消息帧，图片单独传
-    text_frame = {**frame, "body": {**body, "msgtype": "text", "text": {"content": text}}}
+    # 交给 pipeline：用一个只带文字的消息帧，图片单独传。引用已经并进文字里，不再带 quote
+    clean = {k: v for k, v in body.items() if k != "quote"}
+    text_frame = {**frame, "body": {**clean, "msgtype": "text", "text": {"content": text}}}
     reply = await pipeline.handle(
         text_frame,
         on_progress=on_progress,

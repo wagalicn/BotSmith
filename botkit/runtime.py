@@ -777,7 +777,7 @@ def wecom_message_handlers(
     """
     企微各类消息的处理函数：{SDK 事件名: 处理函数}。
 
-    - message.text  文字，进模型
+    - message.text  文字，进模型。带引用（quote）时，引用的图片、文件、文字一并处理
     - message.file  文件，下载存进会话目录，回一句「已收到」，不进模型
     - message.image / message.mixed  图片、图文混排，连同文字交给模型（要开 llm.vision）
 
@@ -832,6 +832,11 @@ def wecom_message_handlers(
         return handler
 
     async def text_work(frame, on_progress):
+        # 带引用的文字消息：引用的图片、文件、文字要一起处理。没有引用的走原来的路径，行为不变
+        if isinstance((frame.get("body") or {}).get("quote"), dict):
+            return await wecom_media.handle_image_message(
+                pipeline, frame, download_fn, on_progress=on_progress
+            )
         return await pipeline.handle(frame, on_progress=on_progress, source="wecom")
 
     async def file_work(frame, on_progress):
